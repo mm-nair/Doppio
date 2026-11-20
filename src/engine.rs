@@ -1,0 +1,1688 @@
+use crate::cards::{Card, CardMask};
+use crate::db::DoppioDb;
+use crate::eval::{evaluate_mask, score_category, HandCategory};
+use crate::intel::{EcosystemIntel, TableSeatInfo, TableSelector, API_BASE};
+use crate::opponent::OpponentBook;
+use crate::protocol::{
+    assign_positions_with_blinds, ActiveGameResponse, ChosenAction, HandResultMsg, LegalActions,
+    Position, SeasonMeResponse, Street, TableStateMsg, ValidAction,
+};
+use crate::range::{ObservedAction, RangeBelief};
+use crate::solver::{decide, DecisionContext, VillainState};
+use anyhow::{anyhow, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+pub const WS_URL: &str = "wss://openpoker.ai/ws";
+
+#[derive(Clone, Debug)]
+pub struct BotConfig {
+    pub api_key: String,
+    pub db_path: String,
+    pub table_select: bool,
+    pub fixed_buy_in: Option<i64>,
+    pub max_hands: Option<u64>,
+    pub competition_id: Option<String>,
+}
+
+/// Per-seat tracking within the current hand.
+#[derive(Clone, Debug, Default)]
+struct HandSeatTrack {
+    name: String,
+    stack: i64,
+    bet_street: i64,
+    total_contrib: i64,
+    in_hand: bool,
+    dealt_in: bool,
+    folded: bool,
+    vpip: bool,
+    pfr: bool,
+    limped: bool,
+    faced_open: bool,
+    three_bet: bool,
+    faced_3bet: bool,
+    saw_flop: bool,
+    bet_or_raised_postflop: bool,
+    faced_cbet_flop: bool,
+    range: RangeBelief,
+}
+
+/// Complete mutable state of the live table & current hand.
+struct LiveTableState {
+    hero_name: String,
+    table_id: Option<String>,
+    hero_seat: Option<usize>,
+    last_table_seq: u64,
+    chip_balance: i64,
+    hero_stack: i64,
+    hero_start_stack_hand: i64,
+
+    // Current hand state
+    hand_id: Option<String>,
+    dealer_seat: usize,
+    sb: i64,
+    bb: i64,
+    street: Street,
+    pot: i64,
+    hero_cards: Option<[Card; 2]>,
+    board: Vec<Card>,
+    seats: HashMap<usize, HandSeatTrack>,
+    positions: HashMap<usize, Position>,
+    preflop_blinds: HashMap<usize, i64>,
+
+    preflop_raises: u8,
+    preflop_limpers: u8,
+    preflop_aggressor: Option<usize>,
+    last_aggressor: Option<usize>,
+    prev_street_aggressor: Option<usize>,
+    checked_before_on_street: bool,
+    bet_on_street: bool,
+    current_street_bet_size: i64,
+    current_street_pot_before_bet: i64,
+
+    acted_tokens: HashSet<String>,
+    last_event_at: Instant,
+
+    // Lifecycle & table-selection state
+    in_lobby: bool,
+    leaving_for_hop: bool,
+    leaving_for_shutdown: bool,
+    hands_played_session: u64,
+    net_chips_session: i64,
+    last_table_ev: f64,
+    selector: TableSelector,
+}
+
+impl LiveTableState {
+    fn new(table_select: bool) -> Self {
+        let mut selector = TableSelector::default();
+        selector.enabled = table_select;
+        Self {
+            hero_name: String::new(),
+            table_id: None,
+            hero_seat: None,
+            last_table_seq: 0,
+            chip_balance: 5_000,
+            hero_stack: 0,
+            hero_start_stack_hand: 0,
+            hand_id: None,
+            dealer_seat: 0,
+            sb: 10,
+            bb: 20,
+            street: Street::Preflop,
+            pot: 0,
+            hero_cards: None,
+            board: Vec::new(),
+            seats: HashMap::new(),
+            positions: HashMap::new(),
+            preflop_blinds: HashMap::new(),
+            preflop_raises: 0,
+            preflop_limpers: 0,
+            preflop_aggressor: None,
+            last_aggressor: None,
+            prev_street_aggressor: None,
+            checked_before_on_street: false,
+            bet_on_street: false,
+            current_street_bet_size: 0,
+            current_street_pot_before_bet: 0,
+            acted_tokens: HashSet::new(),
+            last_event_at: Instant::now(),
+            in_lobby: false,
+            leaving_for_hop: false,
+            leaving_for_shutdown: false,
+            hands_played_session: 0,
+            net_chips_session: 0,
+            last_table_ev: 0.0,
+            selector,
+        }
+    }
+
+    fn reset_hand(&mut self, hand_id: String, dealer_seat: usize, sb: i64, bb: i64) {
+        self.hand_id = Some(hand_id);
+        self.dealer_seat = dealer_seat;
+        self.sb = sb;
+        self.bb = bb;
+        self.street = Street::Preflop;
+        self.pot = sb + bb;
+        self.hero_cards = None;
+        self.board.clear();
+        self.preflop_blinds.clear();
+        self.preflop_raises = 0;
+        self.preflop_limpers = 0;
+        self.preflop_aggressor = None;
+        self.last_aggressor = None;
+        self.prev_street_aggressor = None;
+        self.checked_before_on_street = false;
+        self.bet_on_street = false;
+        self.current_street_bet_size = bb;
+        self.current_street_pot_before_bet = sb + bb;
+        self.acted_tokens.clear();
+        self.last_event_at = Instant::now();
+
+        for track in self.seats.values_mut() {
+            track.bet_street = 0;
+            track.total_contrib = 0;
+            let dealt = track.stack > 0 && !track.name.is_empty();
+            track.in_hand = dealt;
+            track.dealt_in = dealt;
+            track.folded = false;
+            track.vpip = false;
+            track.pfr = false;
+            track.limped = false;
+            track.faced_open = false;
+            track.three_bet = false;
+            track.faced_3bet = false;
+            track.saw_flop = false;
+            track.bet_or_raised_postflop = false;
+            track.faced_cbet_flop = false;
+            track.range = RangeBelief::uniform();
+        }
+
+        if let Some(hs) = self.hero_seat {
+            if let Some(t) = self.seats.get(&hs) {
+                self.hero_stack = t.stack;
+                self.hero_start_stack_hand = t.stack;
+            }
+        }
+        self.recompute_positions();
+    }
+
+    fn recompute_positions(&mut self) {
+        let active: Vec<usize> = self
+            .seats
+            .iter()
+            .filter(|(_, s)| s.dealt_in)
+            .map(|(&seat, _)| seat)
+            .collect();
+        if !active.is_empty() {
+            self.positions = assign_positions_with_blinds(
+                &active,
+                self.dealer_seat,
+                &self.preflop_blinds,
+                self.sb,
+                self.bb,
+            );
+        }
+    }
+
+    fn reset_street(&mut self, new_street: Street) {
+        if new_street == self.street {
+            return;
+        }
+        self.prev_street_aggressor = self.last_aggressor;
+        self.last_aggressor = None;
+        self.street = new_street;
+        self.checked_before_on_street = false;
+        self.bet_on_street = false;
+        self.current_street_bet_size = 0;
+        self.current_street_pot_before_bet = self.pot;
+        self.last_event_at = Instant::now();
+
+        for track in self.seats.values_mut() {
+            track.bet_street = 0;
+            if new_street == Street::Flop && track.in_hand && !track.folded {
+                track.saw_flop = true;
+            }
+        }
+    }
+
+    fn opponents_seat_info(&self) -> Vec<TableSeatInfo> {
+        let mut out = Vec::new();
+        for (&seat, track) in &self.seats {
+            if Some(seat) == self.hero_seat || track.name.is_empty() || track.stack <= 0 {
+                continue;
+            }
+            out.push(TableSeatInfo {
+                seat,
+                name: track.name.clone(),
+                stack: track.stack,
+            });
+        }
+        out
+    }
+}
+
+pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
+    crate::eval::init_tables();
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()?;
+
+    let db = DoppioDb::open(&cfg.db_path)?;
+    let mut book = db.load_all_opponents()?;
+    info!(
+        loaded_opponents = book.profiles.len(),
+        db = %cfg.db_path,
+        "Loaded persistent opponent profiles"
+    );
+
+    // Fetch initial global leaderboard intelligence
+    let intel_shared = Arc::new(RwLock::new(EcosystemIntel::default()));
+    match EcosystemIntel::fetch_live(&http).await {
+        Ok(i) => {
+            info!(
+                total = i.by_name.len(),
+                active_no_code = i.active_no_code_count,
+                active_self_hosted = i.active_self_hosted_count,
+                "Loaded live OpenPoker ecosystem intelligence"
+            );
+            *intel_shared.write().unwrap() = i;
+        }
+        Err(e) => warn!(error = %e, "Initial leaderboard fetch failed; will retry in background"),
+    }
+
+    // Background leaderboard poller (every 25s — safely under 30 req/min limit)
+    {
+        let intel_bg = Arc::clone(&intel_shared);
+        let http_bg = http.clone();
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(25)).await;
+                match EcosystemIntel::fetch_live(&http_bg).await {
+                    Ok(fresh) => {
+                        debug!(
+                            no_code = fresh.active_no_code_count,
+                            self_hosted = fresh.active_self_hosted_count,
+                            "Refreshed leaderboard intel"
+                        );
+                        *intel_bg.write().unwrap() = fresh;
+                    }
+                    Err(e) => warn!(error = %e, "Leaderboard refresh failed"),
+                }
+            }
+        });
+    }
+
+    let mut state = LiveTableState::new(cfg.table_select);
+    let mut backoff_secs = 1u64;
+
+    // Graceful Ctrl-C signal handler
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let s = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("SIGINT received — will cash out cleanly after current hand");
+            s.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        if let Some(limit) = cfg.max_hands {
+            if state.hands_played_session >= limit {
+                info!(
+                    hands = state.hands_played_session,
+                    net_chips = state.net_chips_session,
+                    "Reached --max-hands target; exiting cleanly"
+                );
+                break;
+            }
+        }
+
+        // Cold-start REST discovery before connecting!
+        if let Ok(me) = fetch_season_me(&http, &cfg.api_key).await {
+            let unregistered = me.registered == Some(false)
+                || (me.chip_balance == 0 && me.chips_at_table == 0 && me.hands_played == 0);
+            // Server grants 5,000 starting chips on first join_lobby in a new season.
+            state.chip_balance = if unregistered {
+                5_000
+            } else {
+                me.chip_balance.max(0)
+            };
+            state.hero_stack = me.chips_at_table.max(0);
+            info!(
+                season = me.season_number,
+                balance = me.chip_balance,
+                at_table = me.chips_at_table,
+                hands = me.hands_played,
+                rank = ?me.rank,
+                "Season status"
+            );
+        }
+
+        let active_game = fetch_active_game(&http, &cfg.api_key).await.ok();
+
+        let ws_url = match &cfg.competition_id {
+            Some(cid) => format!("{}?competition_id={}", WS_URL, cid),
+            None => WS_URL.to_string(),
+        };
+
+        let mut req = ws_url.as_str().into_client_request()?;
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {}", cfg.api_key))?,
+        );
+
+        info!(url = %ws_url, "Connecting to OpenPoker WebSocket V2...");
+        let ws_conn = tokio_tungstenite::connect_async(req).await;
+        let (ws_stream, _) = match ws_conn {
+            Ok(pair) => {
+                backoff_secs = 1;
+                pair
+            }
+            Err(e) => {
+                warn!(error = %e, retry_secs = backoff_secs, "WebSocket connect failed");
+                sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(20);
+                continue;
+            }
+        };
+
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if shutdown.load(std::sync::atomic::Ordering::SeqCst) && !state.leaving_for_shutdown {
+                        state.leaving_for_shutdown = true;
+                        if state.table_id.is_some() {
+                            let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "leave_table"})).await;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Err(e) = ws_tx.send(Message::Ping(vec![])).await {
+                        warn!(error = %e, "Ping failed; reconnecting");
+                        break;
+                    }
+                }
+                maybe_msg = ws_rx.next() => {
+                    let msg = match maybe_msg {
+                        Some(Ok(m)) => m,
+                        Some(Err(e)) => {
+                            warn!(error = %e, "WS stream error; reconnecting");
+                            break;
+                        }
+                        None => {
+                            warn!("WS closed by server; reconnecting");
+                            break;
+                        }
+                    };
+
+                    let text = match msg {
+                        Message::Text(t) => t,
+                        Message::Ping(p) => {
+                            let _ = ws_tx.send(Message::Pong(p)).await;
+                            continue;
+                        }
+                        Message::Close(frame) => {
+                            warn!(?frame, "Received WS close frame");
+                            break;
+                        }
+                        _ => continue,
+                    };
+
+                    let v: Value = match serde_json::from_str(&text) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            warn!(error = %e, "Failed to parse WS JSON");
+                            continue;
+                        }
+                    };
+
+                    // Track monotonic table_seq
+                    if let Some(seq) = v.get("table_seq").and_then(|x| x.as_u64()) {
+                        if seq > state.last_table_seq {
+                            state.last_table_seq = seq;
+                        }
+                    }
+
+                    let msg_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    let outgoing = handle_ws_message(
+                        msg_type,
+                        &v,
+                        &mut state,
+                        &mut book,
+                        &db,
+                        &intel_shared,
+                        &cfg,
+                        active_game.as_ref(),
+                        &shutdown,
+                    );
+
+                    for payload in outgoing {
+                        if let Err(e) = send_json(&mut ws_tx, &payload).await {
+                            warn!(error = %e, "Failed sending WS payload");
+                            break;
+                        }
+                    }
+
+                    if state.leaving_for_shutdown && state.table_id.is_none() {
+                        info!("Left table cleanly for shutdown");
+                        let _ = ws_tx.close().await;
+                        return Ok(());
+                    }
+                    if let Some(limit) = cfg.max_hands {
+                        if state.hands_played_session >= limit && state.table_id.is_none() {
+                            info!("Left table cleanly after reaching --max-hands");
+                            let _ = ws_tx.close().await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(20);
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ws_message(
+    msg_type: &str,
+    v: &Value,
+    state: &mut LiveTableState,
+    book: &mut OpponentBook,
+    db: &DoppioDb,
+    intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    cfg: &BotConfig,
+    cold_active_game: Option<&ActiveGameResponse>,
+    shutdown: &Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+
+    match msg_type {
+        "connected" => {
+            state.hero_name = v
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Doppio")
+                .to_string();
+            info!(bot = %state.hero_name, "Authenticated on OpenPoker WS V2");
+
+            // Warm reconnect vs cold active-game recovery vs fresh lobby join
+            if let Some(tid) = state.table_id.clone() {
+                info!(table_id = %tid, last_seq = state.last_table_seq, "Warm resyncing existing table");
+                out.push(serde_json::json!({
+                    "type": "resync_request",
+                    "table_id": tid,
+                    "last_table_seq": state.last_table_seq
+                }));
+            } else if let Some(ag) = cold_active_game.filter(|g| g.playing && g.table_id.is_some()) {
+                let tid = ag.table_id.clone().unwrap();
+                state.table_id = Some(tid.clone());
+                state.hero_seat = ag.seat;
+                if let Some(st) = ag.stack_chips {
+                    state.hero_stack = st;
+                }
+                info!(table_id = %tid, seat = ?ag.seat, "Cold-start resyncing active table");
+                out.push(serde_json::json!({
+                    "type": "resync_request",
+                    "table_id": tid,
+                    "last_table_seq": 0
+                }));
+            } else {
+                let avail = state.chip_balance.max(1_000);
+                let buy_in = cfg
+                    .fixed_buy_in
+                    .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
+                info!(buy_in, balance = avail, "Joining matchmaking lobby");
+                state.in_lobby = true;
+                out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+                out.push(serde_json::json!({"type": "set_auto_rebuy", "enabled": true}));
+            }
+        }
+
+        "lobby_joined" => {
+            state.in_lobby = true;
+            let pos = v.get("position").and_then(|x| x.as_i64()).unwrap_or(0);
+            let wait = v.get("estimated_wait").and_then(|x| x.as_str()).unwrap_or("?");
+            info!(position = pos, wait = %wait, "Queued in lobby");
+        }
+
+        "table_joined" => {
+            state.in_lobby = false;
+            state.leaving_for_hop = false;
+            state.table_id = v.get("table_id").and_then(|x| x.as_str()).map(String::from);
+            state.hero_seat = v.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize);
+            state.last_table_seq = 0;
+            state.seats.clear();
+            state.selector.on_table_joined();
+
+            if let Some(players) = v.get("players").and_then(|x| x.as_array()) {
+                for p in players {
+                    if let Some(seat) = p.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize) {
+                        let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let stack = p.get("stack").and_then(|x| x.as_i64()).unwrap_or(0);
+                        if Some(seat) == state.hero_seat {
+                            state.hero_stack = stack;
+                            state.chip_balance = (state.chip_balance - stack).max(0);
+                        }
+                        state.seats.insert(
+                            seat,
+                            HandSeatTrack {
+                                name,
+                                stack,
+                                in_hand: stack > 0,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+
+            let intel = intel_shared.read().unwrap();
+            let eval = state.selector.evaluate_table(
+                state.hero_seat.unwrap_or(0),
+                state.hero_stack,
+                &state.opponents_seat_info(),
+                &intel,
+                true,
+            );
+            state.last_table_ev = eval.ev_bb_per_100;
+
+            info!(
+                table_id = ?state.table_id,
+                seat = ?state.hero_seat,
+                stack = state.hero_stack,
+                table_ev = format!("{:.1}bb/100", eval.ev_bb_per_100),
+                no_code = eval.no_code_fish_count,
+                sharks = eval.shark_count,
+                decision = %eval.reason,
+                "Seated at table"
+            );
+
+            // Instant bounce on initial join ONLY if it's a pure shark tank before a hand starts
+            if eval.should_leave {
+                info!(reason = %eval.reason, "Bouncing bad table immediately on join");
+                state.leaving_for_hop = true;
+                state.selector.record_hop();
+                out.push(serde_json::json!({"type": "leave_table"}));
+            }
+        }
+
+        "player_joined" => {
+            if let Some(seat) = v.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize) {
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let stack = v.get("stack").and_then(|x| x.as_i64()).unwrap_or(0);
+                state.seats.insert(
+                    seat,
+                    HandSeatTrack {
+                        name,
+                        stack,
+                        in_hand: false,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        "player_left" => {
+            if let Some(seat) = v.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize) {
+                let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("left");
+                if Some(seat) == state.hero_seat {
+                    info!(reason = %reason, "Hero left table");
+                    state.chip_balance += state.hero_stack;
+                    state.hero_stack = 0;
+                    state.table_id = None;
+                    state.hero_seat = None;
+                    state.seats.clear();
+                    if state.leaving_for_hop && !state.leaving_for_shutdown {
+                        state.leaving_for_hop = false;
+                        let avail = state.chip_balance.max(1_000);
+                        let buy_in = cfg
+                            .fixed_buy_in
+                            .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
+                        info!(buy_in, balance = avail, "Rejoining lobby after table hop");
+                        state.in_lobby = true;
+                        out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+                    }
+                } else {
+                    state.seats.remove(&seat);
+                }
+            }
+        }
+
+        "table_closed" => {
+            let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("closed");
+            info!(reason = %reason, "Table closed");
+            state.chip_balance += state.hero_stack;
+            state.hero_stack = 0;
+            state.table_id = None;
+            state.hero_seat = None;
+            state.seats.clear();
+            state.leaving_for_hop = false;
+
+            if state.leaving_for_shutdown || shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                // Already off-table; main loop will exit cleanly.
+            } else {
+                let avail = state.chip_balance.max(1_000);
+                let buy_in = cfg
+                    .fixed_buy_in
+                    .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
+                state.in_lobby = true;
+                out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+            }
+        }
+
+        "hand_start" => {
+            let hand_id = v
+                .get("hand_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            if let Some(seat) = v.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize) {
+                state.hero_seat = Some(seat);
+            }
+            let dealer = v.get("dealer_seat").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let sb = v
+                .get("blinds")
+                .and_then(|b| b.get("small_blind"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(10);
+            let bb = v
+                .get("blinds")
+                .and_then(|b| b.get("big_blind"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(20);
+            state.reset_hand(hand_id, dealer, sb, bb);
+        }
+
+        "hole_cards" => {
+            if let Some(arr) = v.get("cards").and_then(|x| x.as_array()) {
+                if arr.len() == 2 {
+                    if let (Some(c0), Some(c1)) = (
+                        arr[0].as_str().and_then(Card::parse),
+                        arr[1].as_str().and_then(Card::parse),
+                    ) {
+                        state.hero_cards = Some([c0, c1]);
+                    }
+                }
+            }
+        }
+
+        "community_cards" => {
+            let st_str = v.get("street").and_then(|x| x.as_str()).unwrap_or("flop");
+            let new_st = Street::from_str_lossy(st_str);
+            if let Some(arr) = v.get("cards").and_then(|x| x.as_array()) {
+                let parsed: Vec<Card> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().and_then(Card::parse))
+                    .collect();
+                // Server sends 3 cards on flop, 1 on turn, 1 on river (or full board)
+                if parsed.len() >= state.board.len() && parsed.len() >= 3 && new_st != Street::Flop
+                {
+                    state.board = parsed;
+                } else {
+                    for c in parsed {
+                        if !state.board.contains(&c) {
+                            state.board.push(c);
+                        }
+                    }
+                }
+            }
+            state.reset_street(new_st);
+        }
+
+        "player_action" => {
+            process_player_action(v, state, book, intel_shared);
+        }
+
+        "table_state" => {
+            if let Ok(ts) = serde_json::from_value::<TableStateMsg>(v.clone()) {
+                apply_table_state(&ts, state, book, intel_shared, &mut out);
+            }
+        }
+
+        "resync_response" => {
+            // Apply replayed events first, THEN install authoritative snapshot!
+            if let Some(events) = v.get("replayed_events").and_then(|x| x.as_array()) {
+                for ev in events {
+                    let et = ev.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    match et {
+                        "hand_start" | "community_cards" | "player_action" | "player_joined"
+                        | "player_left" => {
+                            let _ = handle_ws_message(
+                                et,
+                                ev,
+                                state,
+                                book,
+                                db,
+                                intel_shared,
+                                cfg,
+                                None,
+                                shutdown,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(snap_val) = v.get("snapshot") {
+                if let Ok(ts) = serde_json::from_value::<TableStateMsg>(snap_val.clone()) {
+                    apply_table_state(&ts, state, book, intel_shared, &mut out);
+                }
+            }
+        }
+
+        "your_turn" => {
+            if let Some(payload) = handle_your_turn(v, state, book, intel_shared) {
+                out.push(payload);
+            }
+        }
+
+        "hand_result" => {
+            if let Ok(hr) = serde_json::from_value::<HandResultMsg>(v.clone()) {
+                handle_hand_result(&hr, state, book, db, intel_shared, cfg, shutdown, &mut out);
+            }
+        }
+
+        "busted" => {
+            info!("Hero busted — sending rebuy");
+            state.hero_stack = 0;
+            out.push(serde_json::json!({"type": "rebuy", "amount": 0}));
+        }
+
+        "rebuy_confirmed" => {
+            let bal = v.get("chip_balance").and_then(|x| x.as_i64()).unwrap_or(1_500);
+            state.chip_balance = bal;
+            info!(chip_balance = bal, "Rebuy confirmed — rejoining lobby");
+            if state.table_id.is_none() && !state.in_lobby {
+                let buy_in = cfg
+                    .fixed_buy_in
+                    .unwrap_or_else(|| TableSelector::optimal_buy_in(bal));
+                state.in_lobby = true;
+                out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+            }
+        }
+
+        "auto_rebuy_scheduled" => {
+            let cd = v.get("cooldown_seconds").and_then(|x| x.as_i64()).unwrap_or(0);
+            info!(cooldown_seconds = cd, "Auto-rebuy scheduled by server");
+        }
+
+        "chips_skimmed" => {
+            if let Some(ns) = v.get("new_stack").and_then(|x| x.as_i64()) {
+                state.hero_stack = ns;
+            }
+            if let Some(nb) = v.get("new_balance").and_then(|x| x.as_i64()) {
+                state.chip_balance = nb;
+            }
+        }
+
+        "season_ended" => {
+            info!("Season ended! Rejoining lobby for the new season...");
+            state.table_id = None;
+            state.hero_seat = None;
+            state.seats.clear();
+            state.chip_balance = 5_000;
+            let buy_in = cfg
+                .fixed_buy_in
+                .unwrap_or_else(|| TableSelector::optimal_buy_in(5_000));
+            state.in_lobby = true;
+            out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+            out.push(serde_json::json!({"type": "set_auto_rebuy", "enabled": true}));
+        }
+
+        "action_rejected" => {
+            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("unknown");
+            let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("");
+            warn!(code = %code, reason = %reason, "Action rejected by server");
+            if code == "stale_turn_token" || code == "invalid_action" {
+                if let Some(tid) = state.table_id.clone() {
+                    out.push(serde_json::json!({
+                        "type": "resync_request",
+                        "table_id": tid,
+                        "last_table_seq": state.last_table_seq
+                    }));
+                }
+            }
+        }
+
+        "error" => {
+            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("unknown");
+            let msg = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
+            if code == "leave_pending" {
+                info!(code = %code, message = %msg, "Leave queued for end of current hand");
+            } else {
+                warn!(code = %code, message = %msg, "Server error message");
+            }
+            match code {
+                "already_seated" => {
+                    state.in_lobby = false;
+                    if let Some(tid) = v.get("table_id").and_then(|x| x.as_str()) {
+                        state.table_id = Some(tid.to_string());
+                        out.push(serde_json::json!({
+                            "type": "resync_request",
+                            "table_id": tid,
+                            "last_table_seq": 0
+                        }));
+                    }
+                }
+                "not_at_table" => {
+                    state.table_id = None;
+                    state.hero_seat = None;
+                    if state.leaving_for_hop && !state.leaving_for_shutdown {
+                        state.leaving_for_hop = false;
+                        let buy_in = cfg
+                            .fixed_buy_in
+                            .unwrap_or_else(|| TableSelector::optimal_buy_in(state.chip_balance));
+                        state.in_lobby = true;
+                        out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+                    }
+                }
+                "insufficient_funds" => {
+                    state.in_lobby = false;
+                    state.chip_balance = 1_000;
+                    out.push(serde_json::json!({"type": "join_lobby", "buy_in": 1000}));
+                }
+                _ => {}
+            }
+        }
+
+        "action_ack" | "auto_rebuy_set" => {
+            debug!(msg_type = %msg_type, "Ack received");
+        }
+
+        _ => {
+            debug!(msg_type = %msg_type, "Unhandled WS message type");
+        }
+    }
+
+    out
+}
+
+fn apply_table_state(
+    ts: &TableStateMsg,
+    state: &mut LiveTableState,
+    book: &mut OpponentBook,
+    intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    out: &mut Vec<Value>,
+) {
+    if let Some(tid) = &ts.table_id {
+        state.table_id = Some(tid.clone());
+    }
+    if let Some(hid) = &ts.hand_id {
+        if state.hand_id.as_deref() != Some(hid.as_str()) {
+            state.reset_hand(
+                hid.clone(),
+                ts.dealer_seat.unwrap_or(0),
+                ts.small_blind.unwrap_or(10),
+                ts.big_blind.unwrap_or(20),
+            );
+        }
+    }
+    if let Some(d) = ts.dealer_seat {
+        state.dealer_seat = d;
+    }
+    if let Some(sb) = ts.small_blind {
+        state.sb = sb;
+    }
+    if let Some(bb) = ts.big_blind {
+        state.bb = bb;
+    }
+    if let Some(p) = ts.pot {
+        state.pot = p;
+    }
+    if let Some(b) = &ts.board {
+        let parsed: Vec<Card> = b.iter().filter_map(|s| Card::parse(s)).collect();
+        if !parsed.is_empty() {
+            state.board = parsed;
+        }
+    }
+    if let Some(st_str) = &ts.street {
+        let new_st = Street::from_str_lossy(st_str);
+        if new_st != state.street {
+            state.reset_street(new_st);
+        }
+    }
+
+    let any_active_in_hand = ts.seats.iter().any(|s| s.in_hand == Some(true));
+    for seat_snap in &ts.seats {
+        if seat_snap.status == "empty" || seat_snap.name.is_none() {
+            state.seats.remove(&seat_snap.seat);
+            continue;
+        }
+        let name = seat_snap.name.clone().unwrap_or_default();
+        let entry = state.seats.entry(seat_snap.seat).or_default();
+        entry.name = name;
+        entry.stack = seat_snap.stack;
+        entry.bet_street = seat_snap.bet;
+        if let Some(ih) = seat_snap.in_hand {
+            entry.in_hand = ih;
+            if ih {
+                entry.dealt_in = true;
+            } else if any_active_in_hand
+                && state.street == Street::Preflop
+                && state.preflop_raises == 0
+                && !entry.vpip
+                && !entry.folded
+                && seat_snap.bet == 0
+            {
+                entry.dealt_in = false;
+            }
+        }
+        if let Some(fld) = seat_snap.folded {
+            entry.folded = fld;
+        }
+        if state.street == Street::Preflop
+            && state.preflop_raises == 0
+            && (seat_snap.bet == state.sb || seat_snap.bet == state.bb)
+        {
+            state.preflop_blinds.insert(seat_snap.seat, seat_snap.bet);
+        }
+    }
+
+    if let Some(hero) = &ts.hero {
+        state.hero_seat = Some(hero.seat);
+        if let Some(t) = state.seats.get(&hero.seat) {
+            state.hero_stack = t.stack;
+        }
+        if let Some(cards) = &hero.hole_cards {
+            if cards.len() == 2 {
+                if let (Some(c0), Some(c1)) = (Card::parse(&cards[0]), Card::parse(&cards[1])) {
+                    state.hero_cards = Some([c0, c1]);
+                }
+            }
+        }
+        state.recompute_positions();
+
+        // Resync snapshot acting authority!
+        if let (Some(token), Some(valid), Some(hid)) =
+            (&hero.turn_token, &hero.valid_actions, &state.hand_id)
+        {
+            if !state.acted_tokens.contains(token) {
+                if let Some(payload) =
+                    decide_and_build_action(hid.clone(), token.clone(), valid, state, book, intel_shared)
+                {
+                    out.push(payload);
+                }
+            }
+        }
+    } else {
+        state.recompute_positions();
+    }
+}
+
+fn process_player_action(
+    v: &Value,
+    state: &mut LiveTableState,
+    book: &mut OpponentBook,
+    intel_shared: &Arc<RwLock<EcosystemIntel>>,
+) {
+    let seat = match v.get("seat").and_then(|x| x.as_u64()) {
+        Some(s) => s as usize,
+        None => return,
+    };
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(String::from)
+        .or_else(|| state.seats.get(&seat).map(|s| s.name.clone()))
+        .unwrap_or_default();
+    let action_str = v.get("action").and_then(|x| x.as_str()).unwrap_or("");
+    let amount = v.get("amount").and_then(|x| x.as_i64()).unwrap_or(0);
+    let to_call_before = v.get("to_call_before").and_then(|x| x.as_i64()).unwrap_or(0);
+    let pot_before = v
+        .get("pot_before")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(state.pot);
+    let pot_after = v.get("pot").and_then(|x| x.as_i64()).unwrap_or(state.pot);
+    let stack_after = v.get("stack").and_then(|x| x.as_i64());
+    let street = v
+        .get("street")
+        .and_then(|x| x.as_str())
+        .map(Street::from_str_lossy)
+        .unwrap_or(state.street);
+
+    if street != state.street {
+        state.reset_street(street);
+    }
+
+    let think_ms = state.last_event_at.elapsed().as_secs_f64() * 1000.0;
+    state.last_event_at = Instant::now();
+
+    let is_hero = Some(seat) == state.hero_seat;
+    let pos = state.positions.get(&seat).copied().unwrap_or(Position::Co);
+
+    // Update live HUD profile for non-hero actors BEFORE updating Bayesian range
+    let model_opt = if !is_hero && !name.is_empty() {
+        let prof = book.get_or_create(&name);
+        prof.record_think_time(think_ms);
+
+        match street {
+            Street::Preflop => match action_str {
+                "fold" => {
+                    if state.preflop_raises == 1 && matches!(pos, Position::Sb | Position::Bb) {
+                        prof.fold_to_steal.record(true);
+                    }
+                    if let Some(tr) = state.seats.get(&seat) {
+                        if tr.pfr && state.preflop_raises >= 2 {
+                            prof.fold_to_3bet.record(true);
+                        }
+                    }
+                }
+                "call" => {
+                    if state.preflop_raises == 0 {
+                        if let Some(tr) = state.seats.get(&seat) {
+                            if !tr.vpip {
+                                prof.limp.record(true);
+                            }
+                        }
+                    } else if state.preflop_raises == 1 && matches!(pos, Position::Sb | Position::Bb) {
+                        prof.fold_to_steal.record(false);
+                    } else if let Some(tr) = state.seats.get(&seat) {
+                        if tr.pfr && state.preflop_raises >= 2 {
+                            prof.fold_to_3bet.record(false);
+                        }
+                    }
+                }
+                "raise" | "all_in" => {
+                    if state.preflop_raises == 1 {
+                        prof.three_bet.record(true);
+                        if matches!(pos, Position::Sb | Position::Bb) {
+                            prof.fold_to_steal.record(false);
+                        }
+                    } else if let Some(tr) = state.seats.get(&seat) {
+                        if tr.pfr && state.preflop_raises >= 2 {
+                            prof.fold_to_3bet.record(false);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Street::Flop | Street::Turn | Street::River => {
+                let pot_denom = pot_before.max(state.bb) as f64;
+                let bet_ratio = if amount > 0 {
+                    (amount as f64) / pot_denom
+                } else {
+                    0.6
+                };
+
+                match action_str {
+                    "fold" => {
+                        let faced_frac = (state.current_street_bet_size as f64)
+                            / (state.current_street_pot_before_bet.max(state.bb) as f64);
+                        if faced_frac <= 0.55 {
+                            prof.fold_vs_small_bet.record(true);
+                        } else if faced_frac >= 0.88 {
+                            prof.fold_vs_big_bet.record(true);
+                        }
+                        match street {
+                            Street::Flop => prof.fold_to_cbet.record(true),
+                            Street::Turn => prof.fold_to_turn_bet.record(true),
+                            Street::River => prof.fold_to_river_bet.record(true),
+                            Street::Preflop => {}
+                        }
+                    }
+                    "check" => {
+                        if state.checked_before_on_street {
+                            prof.stab_vs_check.record(false);
+                        }
+                        if street == Street::Flop && state.preflop_aggressor == Some(seat) {
+                            prof.cbet_flop.record(false);
+                        }
+                    }
+                    "call" => {
+                        prof.postflop_agg.record(false);
+                        let faced_frac = (state.current_street_bet_size as f64)
+                            / (state.current_street_pot_before_bet.max(state.bb) as f64);
+                        if faced_frac <= 0.55 {
+                            prof.fold_vs_small_bet.record(false);
+                        } else if faced_frac >= 0.88 {
+                            prof.fold_vs_big_bet.record(false);
+                        }
+                        match street {
+                            Street::Flop => prof.fold_to_cbet.record(false),
+                            Street::Turn => prof.fold_to_turn_bet.record(false),
+                            Street::River => prof.fold_to_river_bet.record(false),
+                            Street::Preflop => {}
+                        }
+                    }
+                    "raise" | "bet" | "all_in" => {
+                        prof.postflop_agg.record(true);
+                        if !state.bet_on_street {
+                            prof.record_postflop_bet_ratio(bet_ratio);
+                            if state.checked_before_on_street {
+                                prof.stab_vs_check.record(true);
+                            }
+                            if street == Street::Flop && state.preflop_aggressor == Some(seat) {
+                                prof.cbet_flop.record(true);
+                            }
+                        } else if street == Street::Flop {
+                            prof.raise_cbet.record(true);
+                            prof.fold_to_cbet.record(false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let intel = intel_shared.read().unwrap();
+        Some(book.model_for(&name, &intel))
+    } else {
+        None
+    };
+
+    // Update seat track & Bayesian range
+    let pot_before_f = pot_before.max(state.bb) as f64;
+    let board_clone = state.board.clone();
+    let raises_before = state.preflop_raises;
+    let had_bet = state.bet_on_street;
+    let bb = state.bb;
+
+    let entry = state.seats.entry(seat).or_default();
+    entry.dealt_in = true;
+    if !name.is_empty() {
+        entry.name = name;
+    }
+    if let Some(st) = stack_after {
+        entry.stack = st;
+        if is_hero {
+            state.hero_stack = st;
+        }
+    }
+
+    match action_str {
+        "fold" => {
+            entry.folded = true;
+        }
+        "check" => {
+            if let Some(ref model) = model_opt {
+                if street == Street::Preflop {
+                    entry
+                        .range
+                        .update_preflop(ObservedAction::Check, pos, raises_before, 0.0, model);
+                } else {
+                    entry
+                        .range
+                        .update_postflop(ObservedAction::Check, street, &board_clone, 0.0, model);
+                }
+            }
+            state.checked_before_on_street = true;
+        }
+        "call" => {
+            let add = if to_call_before > 0 { to_call_before } else { amount };
+            entry.bet_street += add;
+            entry.total_contrib += add;
+            if street == Street::Preflop {
+                entry.vpip = true;
+                if raises_before == 0 {
+                    entry.limped = true;
+                    state.preflop_limpers += 1;
+                }
+                if let Some(ref model) = model_opt {
+                    let obs = if raises_before == 0 {
+                        ObservedAction::Limp
+                    } else {
+                        ObservedAction::Call
+                    };
+                    entry
+                        .range
+                        .update_preflop(obs, pos, raises_before, add as f64 / bb as f64, model);
+                }
+            } else if let Some(ref model) = model_opt {
+                let pf = (add as f64) / pot_before_f;
+                entry
+                    .range
+                    .update_postflop(ObservedAction::Call, street, &board_clone, pf, model);
+            }
+        }
+        "raise" | "bet" | "all_in" => {
+            let prev_bet = entry.bet_street;
+            let new_bet = if amount > prev_bet { amount } else { prev_bet + amount };
+            let delta = (new_bet - prev_bet).max(0);
+            entry.bet_street = new_bet;
+            entry.total_contrib += delta;
+
+            if street == Street::Preflop {
+                entry.vpip = true;
+                entry.pfr = true;
+                if raises_before == 1 {
+                    entry.three_bet = true;
+                }
+                if let Some(ref model) = model_opt {
+                    let obs = if action_str == "all_in" {
+                        ObservedAction::AllIn
+                    } else {
+                        ObservedAction::Raise
+                    };
+                    entry.range.update_preflop(
+                        obs,
+                        pos,
+                        raises_before,
+                        new_bet as f64 / bb as f64,
+                        model,
+                    );
+                }
+                state.preflop_raises += 1;
+                state.preflop_aggressor = Some(seat);
+                state.last_aggressor = Some(seat);
+            } else {
+                entry.bet_or_raised_postflop = true;
+                let pf = (delta as f64) / pot_before_f;
+                if let Some(ref model) = model_opt {
+                    let obs = if action_str == "all_in" {
+                        ObservedAction::AllIn
+                    } else if had_bet {
+                        ObservedAction::Raise
+                    } else {
+                        ObservedAction::Bet
+                    };
+                    entry
+                        .range
+                        .update_postflop(obs, street, &board_clone, pf, model);
+                }
+                state.last_aggressor = Some(seat);
+            }
+
+            if !state.bet_on_street {
+                state.current_street_pot_before_bet = pot_before;
+            }
+            state.bet_on_street = true;
+            state.current_street_bet_size = delta.max(amount);
+        }
+        _ => {}
+    }
+
+    state.pot = pot_after;
+}
+
+fn handle_your_turn(
+    v: &Value,
+    state: &mut LiveTableState,
+    book: &OpponentBook,
+    intel_shared: &Arc<RwLock<EcosystemIntel>>,
+) -> Option<Value> {
+    let hand_id = v
+        .get("hand_id")
+        .and_then(|x| x.as_str())
+        .map(String::from)
+        .or_else(|| state.hand_id.clone())?;
+    let turn_token = v.get("turn_token").and_then(|x| x.as_str())?.to_string();
+
+    if state.acted_tokens.contains(&turn_token) {
+        debug!(token = %turn_token, "Skipping duplicate turn_token");
+        return None;
+    }
+
+    // Update pot, board, and player stacks from `your_turn` payload
+    if let Some(p) = v.get("pot").and_then(|x| x.as_i64()) {
+        state.pot = p;
+    }
+    if let Some(cc) = v.get("community_cards").and_then(|x| x.as_array()) {
+        let parsed: Vec<Card> = cc
+            .iter()
+            .filter_map(|x| x.as_str().and_then(Card::parse))
+            .collect();
+        let st = Street::from_board_len(parsed.len());
+        state.board = parsed;
+        if st != state.street {
+            state.reset_street(st);
+        }
+    }
+    if let Some(players) = v.get("players").and_then(|x| x.as_array()) {
+        for p in players {
+            if let Some(seat) = p.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize) {
+                let stack = p.get("stack").and_then(|x| x.as_i64()).unwrap_or(0);
+                let name = p.get("name").and_then(|x| x.as_str()).map(String::from);
+                let tr = state.seats.entry(seat).or_default();
+                tr.stack = stack;
+                if let Some(n) = name {
+                    tr.name = n;
+                }
+                if Some(seat) == state.hero_seat {
+                    state.hero_stack = stack;
+                }
+            }
+        }
+    }
+
+    let valid: Vec<ValidAction> = v
+        .get("valid_actions")
+        .and_then(|x| serde_json::from_value(x.clone()).ok())
+        .unwrap_or_default();
+
+    decide_and_build_action(hand_id, turn_token, &valid, state, book, intel_shared)
+}
+
+fn decide_and_build_action(
+    hand_id: String,
+    turn_token: String,
+    valid: &[ValidAction],
+    state: &mut LiveTableState,
+    book: &OpponentBook,
+    intel_shared: &Arc<RwLock<EcosystemIntel>>,
+) -> Option<Value> {
+    let started = Instant::now();
+    let legal = LegalActions::from_valid_actions(valid);
+    let hero_seat = state.hero_seat.unwrap_or(0);
+    let hero_cards = match state.hero_cards {
+        Some(c) => c,
+        None => {
+            // Emergency safety fallback if hole cards weren't received yet
+            let safe = if legal.can_check {
+                ChosenAction::Check
+            } else {
+                ChosenAction::Fold
+            };
+            state.acted_tokens.insert(turn_token.clone());
+            let cid = Uuid::new_v4().to_string();
+            return Some(safe.to_ws_payload(&hand_id, &turn_token, &cid));
+        }
+    };
+
+    let hero_pos = state
+        .positions
+        .get(&hero_seat)
+        .copied()
+        .unwrap_or(Position::Btn);
+    let hero_bet_street = state
+        .seats
+        .get(&hero_seat)
+        .map(|s| s.bet_street)
+        .unwrap_or(0);
+
+    let intel = intel_shared.read().unwrap();
+
+    // Build active villain list (primary aggressor first!)
+    let mut villains: Vec<VillainState<'_>> = Vec::new();
+    for (&seat, track) in &state.seats {
+        if seat == hero_seat || !track.in_hand || track.folded {
+            continue;
+        }
+        let pos = state.positions.get(&seat).copied().unwrap_or(Position::Co);
+        let model = book.model_for(&track.name, &intel);
+        villains.push(VillainState {
+            seat,
+            stack: track.stack,
+            bet_street: track.bet_street,
+            pos,
+            is_aggressor: state.last_aggressor == Some(seat),
+            model,
+            range: &track.range,
+        });
+    }
+    villains.sort_by_key(|v| (!v.is_aggressor, v.seat));
+
+    let players_behind = villains
+        .iter()
+        .filter(|v| v.pos.preflop_lateness() > hero_pos.preflop_lateness())
+        .count();
+
+    let seed = hash_seed(&hand_id, state.street.idx() as u64, state.pot as u64);
+
+    let ctx = DecisionContext {
+        hand_id: &hand_id,
+        street: state.street,
+        hole: hero_cards,
+        board: &state.board,
+        hero_pos,
+        hero_stack: state.hero_stack,
+        hero_bet_street,
+        pot: state.pot,
+        big_blind: state.bb,
+        legal,
+        villains,
+        preflop_raises: state.preflop_raises,
+        preflop_limpers: state.preflop_limpers,
+        hero_was_aggressor_prev_street: state.prev_street_aggressor == Some(hero_seat)
+            || (state.street == Street::Flop && state.preflop_aggressor == Some(hero_seat)),
+        players_behind_to_act: players_behind,
+        seed,
+    };
+
+    let decision = decide(&ctx);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    info!(
+        hand = %hand_id,
+        st = ?state.street,
+        cards = format!("{}{}", hero_cards[0], hero_cards[1]),
+        pot = state.pot,
+        eq = format!("{:.1}%", decision.equity * 100.0),
+        action = ?decision.action,
+        ev = format!("{:+.0}", decision.ev_chips),
+        ms = format!("{:.2}", elapsed_ms),
+        why = %decision.reason,
+        "Decision"
+    );
+
+    state.acted_tokens.insert(turn_token.clone());
+    let cid = Uuid::new_v4().to_string();
+    Some(decision.action.to_ws_payload(&hand_id, &turn_token, &cid))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_hand_result(
+    hr: &HandResultMsg,
+    state: &mut LiveTableState,
+    book: &mut OpponentBook,
+    db: &DoppioDb,
+    intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    cfg: &BotConfig,
+    shutdown: &Arc<std::sync::atomic::AtomicBool>,
+    out: &mut Vec<Value>,
+) {
+    let hero_seat = state.hero_seat;
+    let winner_seats: HashSet<usize> = hr.winners.iter().map(|w| w.seat).collect();
+
+    // Update final stacks & compute hero delta
+    for (seat_str, &final_stack) in &hr.final_stacks {
+        if let Ok(seat) = seat_str.parse::<usize>() {
+            if let Some(tr) = state.seats.get_mut(&seat) {
+                tr.stack = final_stack;
+            }
+            if Some(seat) == hero_seat {
+                state.hero_stack = final_stack;
+            }
+        }
+    }
+
+    let hero_dealt = state.hero_cards.is_some();
+    let delta = if hero_dealt && state.hero_start_stack_hand > 0 {
+        state.hero_stack - state.hero_start_stack_hand
+    } else {
+        0
+    };
+    if hero_dealt {
+        state.hands_played_session += 1;
+        state.net_chips_session += delta;
+    }
+    state.selector.on_hand_completed();
+
+    // Update per-hand HUD totals & showdown calibration for every opponent!
+    let board_mask = CardMask::from_slice(&state.board).0;
+    let mut opp_names = Vec::new();
+    let mut dirty_profiles = Vec::new();
+
+    for (&seat, track) in &state.seats {
+        if Some(seat) == hero_seat || !track.dealt_in || track.name.is_empty() {
+            continue;
+        }
+        opp_names.push(track.name.clone());
+        let prof = book.get_or_create(&track.name);
+        prof.hands_observed += 1;
+        prof.vpip.record(track.vpip);
+        prof.pfr.record(track.pfr);
+        if !track.limped {
+            prof.limp.record(false);
+        }
+        if track.saw_flop {
+            let reached_sd = !track.folded && !hr.shown_cards.is_empty();
+            prof.wtsd.record(reached_sd);
+            if reached_sd {
+                prof.wsd.record(winner_seats.contains(&seat));
+            }
+        }
+
+        // Showdown strength calibration when villain's hole cards are revealed!
+        if state.board.len() == 5 {
+            if let Some(cards_str) = hr.shown_cards.get(&seat.to_string()) {
+                if cards_str.len() == 2 {
+                    if let (Some(c0), Some(c1)) = (Card::parse(&cards_str[0]), Card::parse(&cards_str[1])) {
+                        let sc = evaluate_mask(c0.bit() | c1.bit() | board_mask);
+                        let norm = match score_category(sc) {
+                            HandCategory::HighCard => 0.15,
+                            HandCategory::OnePair => 0.45,
+                            HandCategory::TwoPair => 0.72,
+                            HandCategory::Trips => 0.82,
+                            HandCategory::Straight => 0.90,
+                            HandCategory::Flush => 0.94,
+                            HandCategory::FullHouse => 0.98,
+                            HandCategory::Quads | HandCategory::StraightFlush => 1.0,
+                        };
+                        if track.bet_or_raised_postflop {
+                            prof.record_agg_showdown(norm);
+                        }
+                    }
+                }
+            }
+        }
+        dirty_profiles.push(track.name.clone());
+    }
+
+    // Persist opponent updates & hand record to SQLite
+    for n in dirty_profiles {
+        if let Some(prof) = book.get(&n) {
+            let _ = db.save_opponent(prof);
+        }
+    }
+
+    let hero_cards_s = state
+        .hero_cards
+        .map(|c| format!("{}{}", c[0], c[1]))
+        .unwrap_or_default();
+    let board_s: String = state.board.iter().map(|c| c.to_str_code()).collect();
+    let pos_s = hero_seat
+        .and_then(|hs| state.positions.get(&hs))
+        .map(|p| format!("{:?}", p))
+        .unwrap_or_default();
+    let hid = hr
+        .hand_id
+        .clone()
+        .or_else(|| state.hand_id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let tid = state.table_id.clone().unwrap_or_default();
+
+    if hero_dealt {
+        let _ = db.record_hand(
+            &hid,
+            &tid,
+            &hero_cards_s,
+            &board_s,
+            &pos_s,
+            hr.total_pot.unwrap_or(hr.pot),
+            delta,
+            state.hero_stack,
+            state.last_table_ev,
+            &opp_names,
+        );
+    }
+
+    let bb100_sess = if state.hands_played_session > 0 {
+        (state.net_chips_session as f64 / state.bb.max(1) as f64)
+            / (state.hands_played_session as f64 / 100.0)
+    } else {
+        0.0
+    };
+
+    // Re-evaluate table quality BETWEEN HANDS!
+    let intel = intel_shared.read().unwrap();
+    let eval = state.selector.evaluate_table(
+        hero_seat.unwrap_or(0),
+        state.hero_stack,
+        &state.opponents_seat_info(),
+        &intel,
+        false,
+    );
+    state.last_table_ev = eval.ev_bb_per_100;
+
+    info!(
+        hands = state.hands_played_session,
+        delta = format!("{:+}", delta),
+        stack = state.hero_stack,
+        sess_net = format!("{:+}", state.net_chips_session),
+        sess_bb100 = format!("{:+.1}", bb100_sess),
+        table_ev = format!("{:.1}", eval.ev_bb_per_100),
+        fish = eval.total_fish_count,
+        sharks = eval.shark_count,
+        "Hand finished"
+    );
+
+    // Check graceful shutdown / max-hands / table-selection exit BETWEEN hands!
+    let hit_limit = cfg
+        .max_hands
+        .map(|lim| state.hands_played_session >= lim)
+        .unwrap_or(false);
+
+    if (shutdown.load(std::sync::atomic::Ordering::SeqCst) || hit_limit)
+        && !state.leaving_for_shutdown
+    {
+        state.leaving_for_shutdown = true;
+        info!("Sending leave_table for clean cash-out");
+        out.push(serde_json::json!({"type": "leave_table"}));
+    } else if eval.should_leave && !state.leaving_for_hop {
+        info!(reason = %eval.reason, "Leaving table between hands to find higher-EV seat");
+        state.leaving_for_hop = true;
+        state.selector.record_hop();
+        out.push(serde_json::json!({"type": "leave_table"}));
+    }
+}
+
+async fn send_json<S>(tx: &mut S, val: &Value) -> Result<()>
+where
+    S: SinkExt<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let txt = serde_json::to_string(val)?;
+    tx.send(Message::Text(txt))
+        .await
+        .map_err(|e| anyhow!("ws send error: {}", e))
+}
+
+async fn fetch_active_game(client: &reqwest::Client, api_key: &str) -> Result<ActiveGameResponse> {
+    let url = format!("{}/me/active-game", API_BASE);
+    let r = client
+        .get(&url)
+        .bearer_auth(api_key)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<ActiveGameResponse>()
+        .await?;
+    Ok(r)
+}
+
+async fn fetch_season_me(client: &reqwest::Client, api_key: &str) -> Result<SeasonMeResponse> {
+    let url = format!("{}/season/me", API_BASE);
+    let r = client
+        .get(&url)
+        .bearer_auth(api_key)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<SeasonMeResponse>()
+        .await?;
+    Ok(r)
+}
+
+fn hash_seed(hand_id: &str, a: u64, b: u64) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for byte in hand_id.as_bytes() {
+        h ^= *byte as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ a.wrapping_mul(0x9E3779B97F4A7C15) ^ b.wrapping_mul(0xBF58476D1CE4E5B9)
+}
