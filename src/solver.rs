@@ -8,6 +8,27 @@ use rand::Rng;
 use rand_xoshiro::rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+/// Strategy engine version selector for clean A/B benchmarking & SQLite tracking.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum StrategyVersion {
+    /// v1.0: Exact original Doppio heuristic EV solver (git commit 4ef0e18).
+    V1Original,
+    /// v2.0: Exploitative multi-street EV solver with anti-spew & 0%-rake preflop/red-line upgrades.
+    V2Heuristic,
+    /// v3.0: v2 Preflop/Flop/Turn + Live Real-Time Exact River DCFR Subgame Solver with RNR HUD Node-Locking!
+    V3Dcfr,
+}
+
+impl StrategyVersion {
+    pub fn label(self) -> &'static str {
+        match self {
+            StrategyVersion::V1Original => "v1.0",
+            StrategyVersion::V2Heuristic => "v2.0",
+            StrategyVersion::V3Dcfr => "v3.0",
+        }
+    }
+}
+
 /// Complete decision context passed into Doppio's solver.
 #[derive(Clone, Debug)]
 pub struct DecisionContext<'a> {
@@ -27,6 +48,9 @@ pub struct DecisionContext<'a> {
     pub preflop_limpers: u8,
     pub hero_was_aggressor_prev_street: bool,
     pub players_behind_to_act: usize,
+    pub hero_range: Option<&'a RangeBelief>,
+    pub strategy: StrategyVersion,
+    pub cfr_iters: usize,
     pub seed: u64,
 }
 
@@ -50,6 +74,9 @@ pub struct DecisionOutput {
 }
 
 pub fn decide(ctx: &DecisionContext<'_>) -> DecisionOutput {
+    if ctx.strategy == StrategyVersion::V1Original {
+        return crate::solver_v1::decide_v1(ctx);
+    }
     let out = match ctx.street {
         Street::Preflop => decide_preflop(ctx),
         Street::Flop | Street::Turn | Street::River => decide_postflop(ctx),
@@ -120,18 +147,18 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
         }
 
         let mut open_top = match ctx.hero_pos {
-            Position::Utg => 0.17,
-            Position::Hj => 0.23,
-            Position::Co => 0.32,
-            Position::Btn => 0.48,
+            Position::Utg => 0.20,
+            Position::Hj => 0.27,
+            Position::Co => 0.38,
+            Position::Btn => 0.56,
             Position::Sb => {
                 if ctx.villains.len() == 1 {
-                    0.66
+                    0.74
                 } else {
-                    0.44
+                    0.54
                 }
             }
-            Position::Bb => 0.50,
+            Position::Bb => 0.56,
         };
 
         if matches!(ctx.hero_pos, Position::Co | Position::Btn | Position::Sb) {
@@ -154,12 +181,12 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
                 3.5
             } else if any_station {
                 3.0
-            } else if avg_fold_steal >= 0.60 {
+            } else if avg_fold_steal >= 0.56 {
                 2.2
             } else if ctx.hero_pos == Position::Sb {
-                3.0
+                2.8
             } else {
-                2.5
+                2.3
             };
             let raise_to = (open_mult * bb).round() as i64;
             return DecisionOutput {
@@ -195,11 +222,11 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
         let limpers = ctx.preflop_limpers as f64;
 
         let iso_top = if in_pos {
-            if any_station { 0.40 } else { 0.32 }
+            if any_station { 0.48 } else { 0.40 }
         } else if ctx.hero_pos == Position::Bb {
-            0.24
+            0.28
         } else {
-            0.26
+            0.30
         };
         let iso_cut = 1.0 - iso_top;
 
@@ -226,7 +253,7 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
         }
 
         let speculative = is_pair || (is_suited && (hi == 12 || (hi - lo <= 2 && lo >= 3)));
-        if to_call <= ctx.big_blind && (pct >= 0.44 || (in_pos && speculative && pct >= 0.32)) {
+        if to_call <= ctx.big_blind && (pct >= 0.38 || (in_pos && speculative && pct >= 0.24)) {
             return DecisionOutput {
                 action: ChosenAction::Call,
                 ev_chips: bb * 0.3,
@@ -305,23 +332,26 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
 
         let pot_odds = (to_call as f64) / (pot + to_call as f64);
         let mut call_top = match v_arch {
-            Archetype::NoCodeRock => 0.14,
-            Archetype::NoCodeManiac => 0.44, // call wide & print postflop vs maniacs!
-            Archetype::NoCodeStation => 0.36,
-            _ => (v_pfr * 1.40).clamp(0.18, 0.38),
+            Archetype::NoCodeRock => 0.15,
+            Archetype::NoCodeManiac => 0.48, // call wide & print postflop vs maniacs!
+            Archetype::NoCodeStation => 0.40,
+            _ => (v_pfr * 1.48).clamp(0.20, 0.44),
         };
         if ctx.hero_pos == Position::Bb && to_call_bb <= 4.0 {
-            call_top += 0.16;
-        } else if in_pos && to_call_bb <= 4.5 {
-            call_top += 0.08;
+            call_top += 0.22;
+        } else if in_pos && to_call_bb <= 4.2 {
+            call_top += 0.12;
         }
         if to_call_bb > 4.5 && v_arch != Archetype::NoCodeManiac {
             call_top *= (4.0 / to_call_bb).clamp(0.40, 1.0);
         }
 
         let set_mine_ok = is_pair && eff_stack >= (to_call as f64) * 12.0 && to_call_bb <= 7.0;
-        let suited_implied_ok =
-            in_pos && is_suited && hi - lo == 1 && lo >= 3 && eff_stack >= (to_call as f64) * 14.0 && any_station;
+        let suited_implied_ok = in_pos
+            && is_suited
+            && to_call_bb <= 4.5
+            && (hi == 12 || (hi - lo <= 2 && lo >= 2))
+            && eff_stack >= (to_call as f64) * 13.0;
 
         if pct >= (1.0 - call_top.clamp(0.06, 0.68)) || set_mine_ok || suited_implied_ok {
             return DecisionOutput {
@@ -466,8 +496,53 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
     }
 }
 
-/// Multi-Street Exploitative EV Tree & Nash-Regularized Best-Response Postflop Engine!
+/// Multi-Street Exploitative EV Tree & Live DCFR/RNR Subgame Postflop Engine!
 fn decide_postflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
+    // v3.0: Real-Time Discounted CFR + Restricted Nash Response (HUD Node-Locking) on Turn & River HU!
+    if ctx.strategy == StrategyVersion::V3Dcfr
+        && ctx.cfr_iters > 0
+        && ctx.villains.len() == 1
+        && ctx.street == Street::River
+    {
+        let v = &ctx.villains[0];
+        let hero_is_ip = ctx.hero_pos.postflop_order() > v.pos.postflop_order();
+        let fallback_hr = RangeBelief::uniform();
+        let hr = ctx.hero_range.unwrap_or(&fallback_hr);
+        let iters = if ctx.street == Street::River {
+            ctx.cfr_iters
+        } else {
+            (ctx.cfr_iters * 2 / 3).max(40)
+        };
+        if let Some(cfr_dec) = crate::cfr::solve_hu_subgame_cfr(
+            ctx.street,
+            ctx.hole,
+            ctx.board,
+            ctx.pot,
+            ctx.hero_stack,
+            v.stack,
+            ctx.hero_bet_street,
+            v.bet_street,
+            hero_is_ip,
+            hr,
+            v.range,
+            &v.model,
+            &ctx.legal,
+            iters,
+            ctx.seed,
+        ) {
+            let st_tag = if ctx.street == Street::River { "r" } else { "t" };
+            return DecisionOutput {
+                action: cfr_dec.action,
+                ev_chips: cfr_dec.ev_chips,
+                equity: cfr_dec.equity,
+                reason: format!(
+                    "cfr_{}(a={:.2},{},{:.1}ms)",
+                    st_tag, cfr_dec.lock_alpha, cfr_dec.strategy_summary, cfr_dec.solve_ms
+                ),
+            };
+        }
+    }
+
     let tex = BoardTexture::analyze(ctx.board);
     let feats = HandFeatures::analyze(ctx.hole, ctx.board, &tex);
     let v_refs: Vec<&RangeBelief> = ctx.villains.iter().map(|v| v.range).collect();
@@ -823,24 +898,32 @@ fn evaluate_call_ev(
             .map(|v| (1.0 - v.model.fold_to_turn_bet).clamp(0.25, 0.85))
             .fold(0.0f64, f64::max);
 
+        let turn_draw_scale = if ctx.street == Street::Turn { 0.48 } else { 1.0 };
+        let paired_fd_scale = if tex.is_paired && !feats.has_nut_flush_draw { 0.25 } else { 1.0 };
         let draw_implied = if feats.has_nut_flush_draw || feats.has_combo_draw {
-            0.22 * sticky_factor * rem_after_call.min(pot * 1.8)
-        } else if feats.has_flush_draw || feats.has_oesd {
-            0.14 * sticky_factor * rem_after_call.min(pot * 1.4)
-        } else if feats.is_set || feats.category >= Some(HandCategory::TwoPair) {
-            0.18 * sticky_factor * rem_after_call.min(pot * 1.5)
+            0.20 * turn_draw_scale * sticky_factor * rem_after_call.min(pot * 1.6)
+        } else if feats.has_flush_draw {
+            0.12 * turn_draw_scale * paired_fd_scale * sticky_factor * rem_after_call.min(pot * 1.3)
+        } else if feats.has_oesd {
+            0.11 * turn_draw_scale * sticky_factor * rem_after_call.min(pot * 1.2)
+        } else if feats.is_set || (feats.has_real_made_hand() && feats.category >= Some(HandCategory::TwoPair)) {
+            0.16 * sticky_factor * rem_after_call.min(pot * 1.4)
         } else {
             0.0
         };
         ev += draw_implied;
 
-        if !hero_ip
-            && feats.category == Some(HandCategory::OnePair)
+        if (!feats.has_real_made_hand() && !feats.has_flush_draw && !feats.has_oesd && !feats.has_combo_draw)
+            && to_call > pot * 0.55
+        {
+            ev -= 0.14 * to_call;
+        } else if feats.category == Some(HandCategory::OnePair)
             && !feats.is_overpair
             && !feats.is_top_pair_good_kicker
-            && (tex.is_four_flush || tex.four_straight || to_call > pot * 0.75)
+            && (tex.is_four_flush || tex.four_straight || to_call > pot * 0.65 || (!feats.is_top_pair && to_call > pot * 0.50))
         {
-            ev -= 0.08 * to_call;
+            let oop_m = if hero_ip { 0.08 } else { 0.13 };
+            ev -= oop_m * to_call;
         }
     }
 
@@ -893,8 +976,20 @@ fn evaluate_bet_raise_ev(
         fe_shift -= 0.04;
     }
     if to_call > 0.0 {
-        // Villain ALREADY bet -> their range is stronger, so they fold LESS to a raise!
-        fe_shift -= 0.05;
+        // Villain ALREADY bet -> their range is stronger, so they fold MUCH LESS to a raise!
+        fe_shift -= match ctx.street {
+            Street::Flop => 0.09,
+            Street::Turn => 0.14,
+            Street::River => 0.18,
+            Street::Preflop => 0.08,
+        };
+    } else if pot >= (ctx.big_blind as f64) * 8.0 {
+        // In medium/large pots on Turn/River, villain already continued earlier -> condensed range!
+        match ctx.street {
+            Street::Turn => fe_shift -= 0.04,
+            Street::River => fe_shift -= 0.07,
+            _ => {}
+        }
     }
 
     let mut p_all_fold = 1.0f64;
@@ -979,17 +1074,42 @@ fn evaluate_bet_raise_ev(
         0.0
     };
 
-    // Strict overbet discipline: huge bets (> 1.30x pot) are ONLY for polarized monsters (>= 74% eq_called)
-    // or nut-blocker river bluffs <= 1.6x pot! Penalizes ALL non-nut overbet spews including pure air!
+    // Strict overbet & multi-street air-bluff discipline!
+    // Stops Doppio from firing 105% pot Turn/River bluffs or bluff-raises with air / board-pair-only hands
+    // (the exact root cause of -2,811 chips across 8d9d, QdKs, 5dKh, Ah3s live!), while keeping cheap
+    // 33%-50% flop red-line stabs and polarized nut-blocker bluffs intact!
     let mut overbet_pen = 0.0f64;
-    if pot_frac > 1.30 && eq_called < 0.74 {
-        let blocker_disc = if ctx.street == Street::River && feats.blocks_nut_flush && pot_frac <= 1.75 {
-            0.35
+    if pot_frac > 1.30 && (eq_called < 0.74 || !feats.has_real_made_hand()) {
+        let blocker_disc = if ctx.street == Street::River && feats.blocks_nut_flush && pot_frac <= 1.65 && !any_station {
+            0.40
         } else {
             1.0
         };
-        overbet_pen = (pot_frac - 1.30) * 0.28 * pot * blocker_disc;
+        overbet_pen = (pot_frac - 1.30) * 0.30 * pot * blocker_disc;
     }
 
-    p_all_fold * pot + p_called * ev_called + p_raised * ev_vs_raise - overbet_pen
+    let has_real_draw = ctx.street != Street::River
+        && (feats.has_flush_draw || feats.has_oesd || feats.has_combo_draw);
+    let is_air_bluff = (!feats.has_real_made_hand() || eq_called < 0.20) && !has_real_draw && report.equity_vs_range < 0.32;
+    let mut bluff_spew_pen = 0.0f64;
+    if is_air_bluff {
+        if to_call > 0.0 {
+            // Never bluff-raise big into a bet with pure air / board-pair-only!
+            bluff_spew_pen += (0.24 + 0.16 * pot_frac.min(1.5)) * pot;
+        } else if ctx.street == Street::River && pot_frac >= 0.60 {
+            let good_blocker_bluff = feats.blocks_nut_flush && !any_station && n_villains == 1 && pot_frac <= 1.25;
+            if !good_blocker_bluff {
+                bluff_spew_pen += (0.24 + 0.22 * (pot_frac - 0.50).max(0.0)) * pot;
+            }
+        } else if ctx.street == Street::Turn && pot_frac >= 0.65 {
+            if !(all_rocks && n_villains == 1 && pot_frac <= 0.85) {
+                bluff_spew_pen += (0.18 + 0.18 * (pot_frac - 0.50).max(0.0)) * pot;
+            }
+        }
+        if n_villains >= 2 && pot_frac >= 0.55 {
+            bluff_spew_pen += 0.14 * pot;
+        }
+    }
+
+    p_all_fold * pot + p_called * ev_called + p_raised * ev_vs_raise - overbet_pen - bluff_spew_pen
 }

@@ -349,6 +349,8 @@ pub struct HandFeatures {
     pub is_second_pair: bool,
     pub is_underpair: bool,
     pub is_board_pair_only: bool,
+    pub is_board_two_pair_only: bool,
+    pub is_board_trips_only: bool,
     pub is_set: bool,
     pub is_two_pair_using_both: bool,
     pub has_nut_flush_draw: bool,
@@ -415,13 +417,20 @@ impl HandFeatures {
                 f.is_underpair = true;
             }
         } else if cat == HandCategory::Trips {
-            if pocket_pair && board.iter().any(|c| c.rank() == r0) {
+            let hit0 = board.iter().any(|c| c.rank() == r0);
+            let hit1 = board.iter().any(|c| c.rank() == r1);
+            if pocket_pair && hit0 {
                 f.is_set = true;
+            } else if tex.is_trips && !hit0 && !hit1 {
+                f.is_board_trips_only = true;
             }
         } else if cat == HandCategory::TwoPair {
             let hit0 = board.iter().any(|c| c.rank() == r0);
             let hit1 = board.iter().any(|c| c.rank() == r1);
             f.is_two_pair_using_both = !pocket_pair && hit0 && hit1;
+            if tex.is_double_paired && !pocket_pair && !hit0 && !hit1 {
+                f.is_board_two_pair_only = true;
+            }
         }
 
         // Overcards
@@ -505,6 +514,18 @@ impl HandFeatures {
         f.draw_outs = outs;
         let _ = (hi_hole, lo_hole);
         f
+    }
+
+    /// True iff hero actually improved beyond high-card / pure board-paired hand.
+    #[inline]
+    pub fn has_real_made_hand(&self) -> bool {
+        match self.category {
+            None | Some(HandCategory::HighCard) => false,
+            Some(HandCategory::OnePair) => !self.is_board_pair_only,
+            Some(HandCategory::TwoPair) => !self.is_board_two_pair_only,
+            Some(HandCategory::Trips) => !self.is_board_trips_only,
+            Some(_) => true,
+        }
     }
 }
 

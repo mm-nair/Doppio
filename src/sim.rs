@@ -4,7 +4,7 @@ use crate::intel::{BotIntel, EcosystemIntel, MacroClass};
 use crate::opponent::OpponentBook;
 use crate::protocol::{assign_positions, ChosenAction, LegalActions, Position, Street};
 use crate::range::{hole_preflop_percentile, ObservedAction, RangeBelief};
-use crate::solver::{decide, DecisionContext, VillainState};
+use crate::solver::{decide, DecisionContext, StrategyVersion, VillainState};
 use rand::seq::SliceRandom;
 use rand::Rng;
 use rand_xoshiro::rand_core::SeedableRng;
@@ -19,11 +19,21 @@ pub enum SimTablePreset {
     FishFeast,
     /// Shark tank stress test: 5 strong TAG/LAG regs
     SharkTank,
+    /// Head-to-head A/B benchmark: 3x Doppio v3.0 (DCFR+RNR) vs 3x Doppio v2.0 (Heuristic EV) alternating seats!
+    V3VsV2,
+    /// Head-to-head A/B benchmark: 3x Doppio v3.0 (DCFR+RNR) vs 3x exact OG Doppio v1.0 alternating seats!
+    V3VsV1,
+    /// Head-to-head A/B benchmark: 3x Doppio v2.0 vs 3x exact OG Doppio v1.0 alternating seats!
+    V2VsV1,
+    /// 6-max Royal Rumble: 2x v3.0 vs 2x v2.0 vs 2x OG v1.0 alternating seats!
+    V1V2V3,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SimBotKind {
-    Doppio,
+    DoppioV1,
+    DoppioV2,
+    DoppioV3,
     CallingStation,
     GamblerManiac,
     TheRock,
@@ -61,14 +71,21 @@ pub struct SimReport {
     pub per_player_net: Vec<(String, i64, f64)>,
 }
 
-pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimReport {
+pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVersion, seed: u64) -> SimReport {
     crate::eval::init_tables();
     let start_all = Instant::now();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
 
+    let hero_kind = match strategy {
+        StrategyVersion::V1Original => SimBotKind::DoppioV1,
+        StrategyVersion::V2Heuristic => SimBotKind::DoppioV2,
+        StrategyVersion::V3Dcfr => SimBotKind::DoppioV3,
+    };
+    let hero_name = format!("Doppio_{}", strategy.label());
+
     let lineup: [(String, SimBotKind, MacroClass, f64, f64); 6] = match preset {
         SimTablePreset::MixedOpenPoker => [
-            ("Doppio".into(), SimBotKind::Doppio, MacroClass::ApexShark, 300.0, 0.34),
+            (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
             ("NC_Station1".into(), SimBotKind::CallingStation, MacroClass::NoCodeFish, -180.0, 0.16),
             ("NC_Station2".into(), SimBotKind::CallingStation, MacroClass::NoCodeFish, -150.0, 0.17),
             ("NC_Maniac".into(), SimBotKind::GamblerManiac, MacroClass::NoCodeFish, -220.0, 0.25),
@@ -76,7 +93,7 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimRep
             ("SharpShark".into(), SimBotKind::SharpReg, MacroClass::Shark, 120.0, 0.29),
         ],
         SimTablePreset::FishFeast => [
-            ("Doppio".into(), SimBotKind::Doppio, MacroClass::ApexShark, 300.0, 0.34),
+            (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
             ("NC_Station1".into(), SimBotKind::CallingStation, MacroClass::NoCodeFish, -200.0, 0.16),
             ("NC_Station2".into(), SimBotKind::CallingStation, MacroClass::NoCodeFish, -170.0, 0.17),
             ("NC_Maniac1".into(), SimBotKind::GamblerManiac, MacroClass::NoCodeFish, -240.0, 0.26),
@@ -84,12 +101,44 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimRep
             ("NC_Tag".into(), SimBotKind::NoCodeTag, MacroClass::NoCodeFish, -90.0, 0.20),
         ],
         SimTablePreset::SharkTank => [
-            ("Doppio".into(), SimBotKind::Doppio, MacroClass::ApexShark, 300.0, 0.34),
+            (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
             ("Shark1".into(), SimBotKind::SharpReg, MacroClass::Shark, 140.0, 0.30),
             ("Shark2".into(), SimBotKind::SharpReg, MacroClass::Shark, 160.0, 0.31),
             ("Shark3".into(), SimBotKind::SharpReg, MacroClass::ApexShark, 250.0, 0.32),
             ("Shark4".into(), SimBotKind::NoCodeTag, MacroClass::Shark, 80.0, 0.26),
             ("Shark5".into(), SimBotKind::SharpReg, MacroClass::Shark, 110.0, 0.29),
+        ],
+        SimTablePreset::V3VsV2 => [
+            ("Doppio_v3_A".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_A".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_B".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_B".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_C".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_C".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V3VsV1 => [
+            ("Doppio_v3_A".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_A".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_B".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_B".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_C".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_C".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V2VsV1 => [
+            ("Doppio_v2_A".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_A".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_B".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_B".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_C".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_C".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V1V2V3 => [
+            ("Doppio_v3_A".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_A".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_A".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_B".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_B".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_B".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
         ],
     };
 
@@ -140,9 +189,7 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimRep
 
         let mut players: Vec<SimPlayer> = (0..6)
             .map(|seat| {
-                let buyin = if seat == 0 {
-                    5_000
-                } else if matches!(lineup[seat].1, SimBotKind::SharpReg) {
+                let buyin = if matches!(lineup[seat].1, SimBotKind::DoppioV2 | SimBotKind::DoppioV3 | SimBotKind::SharpReg) {
                     5_000
                 } else {
                     2_000
@@ -272,7 +319,13 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimRep
                 let pos = positions[&actor];
 
                 let action = match players[actor].kind {
-                    SimBotKind::Doppio => {
+                    SimBotKind::DoppioV1 | SimBotKind::DoppioV2 | SimBotKind::DoppioV3 => {
+                        let act_strat = match players[actor].kind {
+                            SimBotKind::DoppioV1 => StrategyVersion::V1Original,
+                            SimBotKind::DoppioV2 => StrategyVersion::V2Heuristic,
+                            SimBotKind::DoppioV3 => StrategyVersion::V3Dcfr,
+                            _ => unreachable!(),
+                        };
                         let t0 = Instant::now();
                         let mut v_list = Vec::new();
                         for op in &players {
@@ -313,11 +366,16 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimRep
                             hero_was_aggressor_prev_street: prev_street_aggressor == Some(actor)
                                 || (street == Street::Flop && preflop_aggressor == Some(actor)),
                             players_behind_to_act: behind,
-                            seed: (hand_idx as u64).wrapping_mul(10007) ^ (street.idx() as u64) ^ (guard as u64),
+                            hero_range: Some(&players[actor].range),
+                            strategy: act_strat,
+                            cfr_iters: 75,
+                            seed: (hand_idx as u64).wrapping_mul(10007) ^ (street.idx() as u64) ^ (guard as u64) ^ (actor as u64 * 997),
                         };
                         let d = decide(&ctx);
-                        decision_time_ns += t0.elapsed().as_nanos();
-                        decision_count += 1;
+                        if actor == 0 {
+                            decision_time_ns += t0.elapsed().as_nanos();
+                            decision_count += 1;
+                        }
                         d.action.sanitize(&legal)
                     }
                     kind => sim_villain_decide(
@@ -335,9 +393,9 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, seed: u64) -> SimRep
                     .sanitize(&legal),
                 };
 
-                // Update opponent telemetry & Bayesian range if actor != Doppio
+                // Update HUD telemetry & Bayesian range for ALL seats (including Hero's own range for DCFR!)
                 let pot_before_act = pot;
-                if actor != 0 {
+                {
                     let prof = book.get_or_create(&players[actor].name);
                     update_sim_hud(
                         prof,
@@ -873,7 +931,7 @@ fn sim_villain_decide(
                     ChosenAction::Fold
                 }
             }
-            SimBotKind::Doppio => unreachable!(),
+            SimBotKind::DoppioV1 | SimBotKind::DoppioV2 | SimBotKind::DoppioV3 => unreachable!(),
         }
     }
 
@@ -1004,6 +1062,6 @@ fn sim_villain_decide(
                 }
             }
         }
-        SimBotKind::Doppio => unreachable!(),
+        SimBotKind::DoppioV1 | SimBotKind::DoppioV2 | SimBotKind::DoppioV3 => unreachable!(),
     }
 }

@@ -2,13 +2,13 @@ use crate::cards::{Card, CardMask};
 use crate::db::DoppioDb;
 use crate::eval::{evaluate_mask, score_category, HandCategory};
 use crate::intel::{EcosystemIntel, TableSeatInfo, TableSelector, API_BASE};
-use crate::opponent::OpponentBook;
+use crate::opponent::{OpponentBook, OpponentModel};
 use crate::protocol::{
     assign_positions_with_blinds, ActiveGameResponse, ChosenAction, HandResultMsg, LegalActions,
     Position, SeasonMeResponse, Street, TableStateMsg, ValidAction,
 };
 use crate::range::{ObservedAction, RangeBelief};
-use crate::solver::{decide, DecisionContext, VillainState};
+use crate::solver::{decide, DecisionContext, StrategyVersion, VillainState};
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -32,6 +32,7 @@ pub struct BotConfig {
     pub fixed_buy_in: Option<i64>,
     pub max_hands: Option<u64>,
     pub competition_id: Option<String>,
+    pub strategy: StrategyVersion,
 }
 
 /// Per-seat tracking within the current hand.
@@ -96,6 +97,9 @@ struct LiveTableState {
     in_lobby: bool,
     leaving_for_hop: bool,
     leaving_for_shutdown: bool,
+    last_bounced_table_id: Option<String>,
+    same_table_bounces: u32,
+    pending_rejoin_at: Option<Instant>,
     hands_played_session: u64,
     net_chips_session: i64,
     last_table_ev: f64,
@@ -139,6 +143,9 @@ impl LiveTableState {
             in_lobby: false,
             leaving_for_hop: false,
             leaving_for_shutdown: false,
+            last_bounced_table_id: None,
+            same_table_bounces: 0,
+            pending_rejoin_at: None,
             hands_played_session: 0,
             net_chips_session: 0,
             last_table_ev: 0.0,
@@ -261,9 +268,11 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
     let db = DoppioDb::open(&cfg.db_path)?;
     let mut book = db.load_all_opponents()?;
     info!(
+        version = env!("CARGO_PKG_VERSION"),
+        strategy = cfg.strategy.label(),
         loaded_opponents = book.profiles.len(),
         db = %cfg.db_path,
-        "Loaded persistent opponent profiles"
+        "Starting Doppio live engine"
     );
 
     // Fetch initial global leaderboard intelligence
@@ -383,9 +392,24 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        let mut rejoin_tick = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             tokio::select! {
+                _ = rejoin_tick.tick() => {
+                    if let Some(due) = state.pending_rejoin_at {
+                        if Instant::now() >= due && state.table_id.is_none() && !state.in_lobby && !state.leaving_for_shutdown {
+                            state.pending_rejoin_at = None;
+                            let avail = state.chip_balance.max(1_000);
+                            let buy_in = cfg
+                                .fixed_buy_in
+                                .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
+                            info!(buy_in, balance = avail, "Rejoining lobby after anti-boomerang pause");
+                            state.in_lobby = true;
+                            let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "join_lobby", "buy_in": buy_in})).await;
+                        }
+                    }
+                }
                 _ = heartbeat.tick() => {
                     if shutdown.load(std::sync::atomic::Ordering::SeqCst) && !state.leaving_for_shutdown {
                         state.leaving_for_shutdown = true;
@@ -553,7 +577,14 @@ fn handle_ws_message(
         "table_joined" => {
             state.in_lobby = false;
             state.leaving_for_hop = false;
-            state.table_id = v.get("table_id").and_then(|x| x.as_str()).map(String::from);
+            state.pending_rejoin_at = None;
+            let new_tid = v.get("table_id").and_then(|x| x.as_str()).map(String::from);
+            if new_tid.is_some() && new_tid == state.last_bounced_table_id {
+                state.same_table_bounces = state.same_table_bounces.saturating_add(1);
+            } else {
+                state.same_table_bounces = 0;
+            }
+            state.table_id = new_tid;
             state.hero_seat = v.get("seat").and_then(|x| x.as_u64()).map(|x| x as usize);
             state.last_table_seq = 0;
             state.seats.clear();
@@ -632,6 +663,7 @@ fn handle_ws_message(
                 let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("left");
                 if Some(seat) == state.hero_seat {
                     info!(reason = %reason, "Hero left table");
+                    let left_tid = state.table_id.clone();
                     state.chip_balance += state.hero_stack;
                     state.hero_stack = 0;
                     state.table_id = None;
@@ -639,13 +671,11 @@ fn handle_ws_message(
                     state.seats.clear();
                     if state.leaving_for_hop && !state.leaving_for_shutdown {
                         state.leaving_for_hop = false;
-                        let avail = state.chip_balance.max(1_000);
-                        let buy_in = cfg
-                            .fixed_buy_in
-                            .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
-                        info!(buy_in, balance = avail, "Rejoining lobby after table hop");
-                        state.in_lobby = true;
-                        out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+                        state.last_bounced_table_id = left_tid;
+                        // Anti-boomerang pause: let another bot fill the bad seat so matchmaker rotates us to a fresh table!
+                        let wait_secs = (5 + (state.same_table_bounces as u64) * 7).min(20);
+                        info!(wait_secs, same_bounces = state.same_table_bounces, "Pausing before lobby rejoin to avoid same-table boomerang");
+                        state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(wait_secs));
                     }
                 } else {
                     state.seats.remove(&seat);
@@ -740,7 +770,7 @@ fn handle_ws_message(
 
         "table_state" => {
             if let Ok(ts) = serde_json::from_value::<TableStateMsg>(v.clone()) {
-                apply_table_state(&ts, state, book, intel_shared, &mut out);
+                apply_table_state(&ts, state, book, intel_shared, cfg, &mut out);
             }
         }
 
@@ -770,13 +800,13 @@ fn handle_ws_message(
             }
             if let Some(snap_val) = v.get("snapshot") {
                 if let Ok(ts) = serde_json::from_value::<TableStateMsg>(snap_val.clone()) {
-                    apply_table_state(&ts, state, book, intel_shared, &mut out);
+                    apply_table_state(&ts, state, book, intel_shared, cfg, &mut out);
                 }
             }
         }
 
         "your_turn" => {
-            if let Some(payload) = handle_your_turn(v, state, book, intel_shared) {
+            if let Some(payload) = handle_your_turn(v, state, book, intel_shared, cfg) {
                 out.push(payload);
             }
         }
@@ -907,6 +937,7 @@ fn apply_table_state(
     state: &mut LiveTableState,
     book: &mut OpponentBook,
     intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    cfg: &BotConfig,
     out: &mut Vec<Value>,
 ) {
     if let Some(tid) = &ts.table_id {
@@ -1003,7 +1034,7 @@ fn apply_table_state(
         {
             if !state.acted_tokens.contains(token) {
                 if let Some(payload) =
-                    decide_and_build_action(hid.clone(), token.clone(), valid, state, book, intel_shared)
+                    decide_and_build_action(hid.clone(), token.clone(), valid, state, book, intel_shared, cfg)
                 {
                     out.push(payload);
                 }
@@ -1171,6 +1202,9 @@ fn process_player_action(
 
         let intel = intel_shared.read().unwrap();
         Some(book.model_for(&name, &intel))
+    } else if is_hero {
+        // Track Hero's own perceived 1,326-combo range for Real-Time DCFR Subgame Solving!
+        Some(OpponentModel::infer(None, None))
     } else {
         None
     };
@@ -1304,6 +1338,7 @@ fn handle_your_turn(
     state: &mut LiveTableState,
     book: &OpponentBook,
     intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    cfg: &BotConfig,
 ) -> Option<Value> {
     let hand_id = v
         .get("hand_id")
@@ -1354,7 +1389,7 @@ fn handle_your_turn(
         .and_then(|x| serde_json::from_value(x.clone()).ok())
         .unwrap_or_default();
 
-    decide_and_build_action(hand_id, turn_token, &valid, state, book, intel_shared)
+    decide_and_build_action(hand_id, turn_token, &valid, state, book, intel_shared, cfg)
 }
 
 fn decide_and_build_action(
@@ -1364,6 +1399,7 @@ fn decide_and_build_action(
     state: &mut LiveTableState,
     book: &OpponentBook,
     intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    cfg: &BotConfig,
 ) -> Option<Value> {
     let started = Instant::now();
     let legal = LegalActions::from_valid_actions(valid);
@@ -1423,6 +1459,8 @@ fn decide_and_build_action(
 
     let seed = hash_seed(&hand_id, state.street.idx() as u64, state.pot as u64);
 
+    let hero_range = state.seats.get(&hero_seat).map(|s| &s.range);
+
     let ctx = DecisionContext {
         hand_id: &hand_id,
         street: state.street,
@@ -1440,6 +1478,9 @@ fn decide_and_build_action(
         hero_was_aggressor_prev_street: state.prev_street_aggressor == Some(hero_seat)
             || (state.street == Street::Flop && state.preflop_aggressor == Some(hero_seat)),
         players_behind_to_act: players_behind,
+        hero_range,
+        strategy: cfg.strategy,
+        cfr_iters: 160,
         seed,
     };
 
@@ -1588,6 +1629,7 @@ fn handle_hand_result(
             state.hero_stack,
             state.last_table_ev,
             &opp_names,
+            cfg.strategy.label(),
         );
     }
 

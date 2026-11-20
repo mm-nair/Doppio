@@ -36,9 +36,15 @@ impl DoppioDb {
                  hero_stack_end INTEGER,
                  table_ev REAL,
                  opponents_json TEXT,
+                 strategy_version TEXT NOT NULL DEFAULT 'v1.0',
                  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
              );",
         )?;
+        // Non-breaking migration for existing v1.0 databases
+        let _ = conn.execute(
+            "ALTER TABLE hands ADD COLUMN strategy_version TEXT NOT NULL DEFAULT 'v1.0'",
+            [],
+        );
         Ok(Self { conn })
     }
 
@@ -91,12 +97,13 @@ impl DoppioDb {
         hero_stack_end: i64,
         table_ev: f64,
         opponents: &[String],
+        strategy_version: &str,
     ) -> Result<()> {
         let opps_json = serde_json::to_string(opponents)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO hands
-             (hand_id, table_id, hero_cards, board, position, pot, delta_chips, hero_stack_end, table_ev, opponents_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             (hand_id, table_id, hero_cards, board, position, pot, delta_chips, hero_stack_end, table_ev, opponents_json, strategy_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 hand_id,
                 table_id,
@@ -107,7 +114,8 @@ impl DoppioDb {
                 delta_chips,
                 hero_stack_end,
                 table_ev,
-                opps_json
+                opps_json,
+                strategy_version
             ],
         )?;
         Ok(())

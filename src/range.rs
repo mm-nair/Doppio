@@ -303,7 +303,13 @@ impl RangeBelief {
 
         let fold_p = model.fold_prob_to_bet(street, pot_fraction) as f32;
         let raise_p = model.raise_prob_vs_bet(street, pot_fraction) as f32;
-        let bluff_f = model.bluff_freq as f32;
+        let street_bluff_mult: f32 = match street {
+            Street::Flop => 1.0,
+            Street::Turn => if model.archetype == crate::opponent::Archetype::NoCodeManiac { 0.88 } else { 0.68 },
+            Street::River => if model.archetype == crate::opponent::Archetype::NoCodeManiac { 0.80 } else { 0.48 },
+            Street::Preflop => 1.0,
+        };
+        let bluff_f = (model.bluff_freq as f32) * street_bluff_mult;
         let stab_f = model.stab_vs_check as f32;
         let is_river = street == Street::River;
 
@@ -350,21 +356,27 @@ impl RangeBelief {
                     (above_low * below_high + draw_boost).min(1.0)
                 }
                 ObservedAction::Bet => {
-                    // Value threshold scales with bet size (bigger bet = more polarized!)
-                    let val_width = (0.42 / (pot_fraction.clamp(0.30, 2.0) as f32).powf(0.35))
-                        .clamp(0.16, 0.52);
+                    // Value threshold scales with bet size AND street (turn/river big bets are condensed value!)
+                    let st_narrow = match street {
+                        Street::River => 0.78,
+                        Street::Turn => 0.88,
+                        _ => 1.0,
+                    };
+                    let val_width = ((0.42 * st_narrow) / (pot_fraction.clamp(0.30, 2.2) as f32).powf(0.40))
+                        .clamp(0.12, 0.52);
                     let val_cut = 1.0 - val_width;
-                    let val = sigmoid((s - val_cut) * 14.0);
+                    let val = sigmoid((s - val_cut) * 15.0);
                     let draw_semi = if has_fd { 0.55 } else { 0.0 };
-                    let pure_bluff = bluff_f * (0.45 + 0.55 * (1.0 - s));
+                    let pure_bluff = bluff_f * (0.42 + 0.48 * (1.0 - s));
                     (val + draw_semi + pure_bluff).min(1.0)
                 }
                 ObservedAction::Raise => {
-                    // Raising postflop is heavily polarized (monsters + combo draws + maniac bluffs)
-                    let val_cut = (1.0 - (raise_p * 1.35).clamp(0.08, 0.36)).clamp(0.62, 0.93);
-                    let val = sigmoid((s - val_cut) * 18.0);
-                    let draw_semi = if has_fd { 0.45 * (0.5 + bluff_f) } else { 0.0 };
-                    let pure_bluff = bluff_f * 0.65 * sigmoid((0.40 - s) * 6.0);
+                    // Raising postflop (especially turn/river!) is heavily nut-weighted
+                    let st_narrow = if is_river { 0.72 } else if street == Street::Turn { 0.84 } else { 1.0 };
+                    let val_cut = (1.0 - (raise_p * 1.25 * st_narrow).clamp(0.06, 0.32)).clamp(0.66, 0.94);
+                    let val = sigmoid((s - val_cut) * 19.0);
+                    let draw_semi = if has_fd { 0.42 * (0.5 + bluff_f) } else { 0.0 };
+                    let pure_bluff = bluff_f * 0.50 * sigmoid((0.35 - s) * 6.0);
                     (val + draw_semi + pure_bluff).min(1.0)
                 }
                 ObservedAction::AllIn => {

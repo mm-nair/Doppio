@@ -259,6 +259,16 @@ impl OpponentModel {
             }
         }
 
+        // Zero-shot win_rate shark subtype from public leaderboard:
+        // Top-35 OpenPoker crushers with win_rate >= 26% (Synapse, flopzilla99, acehighandy, river_bot)
+        // play 50-80% VPIP, stab checks 65-80%, float small bets (FCb ~24%), and fold to big polarized pressure.
+        // Tight TAG grinders with win_rate <= 17% (nagibator, Samurai_bot, erasmuspoker) play 16-22% VPIP and fold 58%+ to c-bets!
+        let lb_wr = intel
+            .filter(|b| b.hands_played >= 100)
+            .map(|b| b.win_rate);
+        let is_redline_shark = lb_wr.map(|w| w >= 0.26).unwrap_or(false);
+        let is_nit_shark = lb_wr.map(|w| w <= 0.17).unwrap_or(false);
+
         // Step 3: Archetype-specific Bayesian priors
         let (
             p_vpip,
@@ -298,13 +308,25 @@ impl OpponentModel {
                 0.44, 0.22, 0.16, 0.09, 0.38, 0.40, 0.58, 0.32, 0.30, 0.28, 0.45, 0.40, 0.24,
                 0.30, 0.38, 0.02,
             ),
+            Archetype::SvanCloneShark if is_redline_shark => (
+                0.62, 0.18, 0.32, 0.08, 0.44, 0.40, 0.62, 0.32, 0.30, 0.32, 0.66, 0.56, 0.30,
+                0.68, 0.28, 0.09,
+            ),
+            Archetype::SvanCloneShark if is_nit_shark => (
+                0.19, 0.15, 0.03, 0.07, 0.60, 0.66, 0.62, 0.58, 0.46, 0.42, 0.26, 0.44, 0.14,
+                0.68, 0.24, 0.05,
+            ),
             Archetype::SvanCloneShark => (
-                0.34, 0.24, 0.08, 0.10, 0.48, 0.52, 0.65, 0.42, 0.38, 0.36, 0.48, 0.52, 0.26,
-                0.58, 0.30, 0.12,
+                0.36, 0.24, 0.10, 0.10, 0.48, 0.52, 0.65, 0.42, 0.38, 0.36, 0.48, 0.52, 0.24,
+                0.58, 0.30, 0.10,
+            ),
+            Archetype::ApexShark if is_redline_shark => (
+                0.56, 0.28, 0.20, 0.10, 0.44, 0.38, 0.66, 0.28, 0.28, 0.32, 0.70, 0.58, 0.30,
+                0.70, 0.29, 0.14,
             ),
             Archetype::ApexShark => (
-                0.30, 0.25, 0.03, 0.11, 0.46, 0.50, 0.66, 0.40, 0.36, 0.34, 0.52, 0.56, 0.28,
-                0.62, 0.31, 0.18,
+                0.32, 0.25, 0.04, 0.11, 0.46, 0.50, 0.66, 0.38, 0.34, 0.32, 0.54, 0.56, 0.26,
+                0.62, 0.31, 0.15,
             ),
         };
 
@@ -326,19 +348,19 @@ impl OpponentModel {
             mut bluff_freq,
             mut sizing_elasticity,
         ) = if let Some(p) = profile {
-            let vpip = p.vpip.posterior(p_vpip, 12.0);
-            let pfr = p.pfr.posterior(p_pfr, 12.0);
-            let limp = p.limp.posterior(p_limp, 12.0);
-            let three_bet = p.three_bet.posterior(p_3bet, 14.0);
-            let fold_to_3bet = p.fold_to_3bet.posterior(p_f3bet, 8.0);
-            let fold_to_steal = p.fold_to_steal.posterior(p_fsteal, 8.0);
-            let cbet_flop = p.cbet_flop.posterior(p_cbet, 8.0);
-            let fold_to_cbet = p.fold_to_cbet.posterior(p_fcbet, 8.0);
-            let fold_to_turn_bet = p.fold_to_turn_bet.posterior(p_fturn, 7.0);
-            let fold_to_river_bet = p.fold_to_river_bet.posterior(p_friver, 6.0);
-            let stab_vs_check = p.stab_vs_check.posterior(p_stab, 8.0);
-            let agg_freq = p.postflop_agg.posterior(p_agg, 10.0);
-            let wtsd = p.wtsd.posterior(p_wtsd, 10.0);
+            let vpip = p.vpip.posterior(p_vpip, 7.5);
+            let pfr = p.pfr.posterior(p_pfr, 7.5);
+            let limp = p.limp.posterior(p_limp, 7.5);
+            let three_bet = p.three_bet.posterior(p_3bet, 10.0);
+            let fold_to_3bet = p.fold_to_3bet.posterior(p_f3bet, 6.5);
+            let fold_to_steal = p.fold_to_steal.posterior(p_fsteal, 6.5);
+            let cbet_flop = p.cbet_flop.posterior(p_cbet, 6.5);
+            let fold_to_cbet = p.fold_to_cbet.posterior(p_fcbet, 6.0);
+            let fold_to_turn_bet = p.fold_to_turn_bet.posterior(p_fturn, 5.5);
+            let fold_to_river_bet = p.fold_to_river_bet.posterior(p_friver, 5.0);
+            let stab_vs_check = p.stab_vs_check.posterior(p_stab, 6.0);
+            let agg_freq = p.postflop_agg.posterior(p_agg, 7.5);
+            let wtsd = p.wtsd.posterior(p_wtsd, 8.0);
 
             let mut bf = p_bluff;
             if p.agg_showdown_samples >= 4.0 {

@@ -245,9 +245,9 @@ impl TableSelector {
     /// - When starting fresh at 5,000: buy in for 2,500 (125 BB) to cover normal fish
     ///   while preventing an unlucky first-orbit cooler from triggering a rebuy cooldown.
     pub fn optimal_buy_in(chip_balance: i64) -> i64 {
-        if chip_balance >= 8_000 {
+        if chip_balance >= 7_500 {
             5_000
-        } else if chip_balance >= 5_000 {
+        } else if chip_balance >= 4_500 {
             3_000
         } else if chip_balance >= 2_000 {
             (chip_balance / 2).max(1_500).min(2_500)
@@ -406,12 +406,20 @@ impl TableSelector {
         let mut reason = "good_table".to_string();
 
         if !on_cooldown {
-            // Rule 1: Pure shark tank (0 fish AND >= 2 sharks) -> instant bounce!
-            if total_fish_count == 0 && shark_count >= 2 && opponents.len() >= 3 {
+            // Rule 1A: Pure shark tank (EVEN 3-handed!) -> instant bounce!
+            if total_fish_count == 0 && shark_count >= 2 && opponents.len() >= 2 {
                 should_leave = true;
                 reason = format!(
                     "shark_tank(0_fish,{}_sharks,ev={:.1})",
                     shark_count, ev_bb_per_100
+                );
+            }
+            // Rule 1B: ApexShark Avoidance (never sit 3-handed with #1 Synapse / #6 flopzilla99 unless juicy fish!)
+            else if apex_shark_count >= 1 && ev_bb_per_100 < 22.0 && opponents.len() >= 2 {
+                should_leave = true;
+                reason = format!(
+                    "apex_shark_avoid({}_apex,ev={:.1},fish={})",
+                    apex_shark_count, ev_bb_per_100, total_fish_count
                 );
             }
             // Rule 2: Profit-banking anti-cooler lock!
@@ -427,17 +435,25 @@ impl TableSelector {
                     hero_stack, total_fish_chips
                 );
             }
-            // Rule 3: Low Table EV (e.g. 1 tiny fish split across 4 sharks -> better tables exist!)
+            // Rule 3A: Negative / Zero EV Table Trap (even with 1 weak fish outweighed by sharks!)
+            else if opponents.len() >= 3 && ev_bb_per_100 < 4.0 {
+                should_leave = true;
+                reason = format!(
+                    "neg_ev(ev={:.1},fish={},sharks={})",
+                    ev_bb_per_100, total_fish_count, shark_count
+                );
+            }
+            // Rule 3B: Low Table EV (better fish tables exist!)
             else if opponents.len() >= 4 && ev_bb_per_100 < threshold && no_code_fish_count == 0 {
                 should_leave = true;
                 reason = format!(
                     "low_ev(ev={:.1}<{:.1},fish={},sharks={})",
                     ev_bb_per_100, threshold, total_fish_count, shark_count
                 );
-            } else if opponents.len() >= 5
+            } else if opponents.len() >= 4
                 && ev_bb_per_100 < (threshold * 0.65)
                 && total_fish_count <= 1
-                && shark_count >= 3
+                && shark_count >= 2
             {
                 should_leave = true;
                 reason = format!(

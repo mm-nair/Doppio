@@ -5,6 +5,7 @@ use doppio::engine::{run_live_bot, BotConfig};
 use doppio::eval::{evaluate_mask, init_tables};
 use doppio::intel::{EcosystemIntel, MacroClass};
 use doppio::sim::{run_simulation, SimTablePreset};
+use doppio::solver::StrategyVersion;
 use rand::Rng;
 use rand_xoshiro::rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -37,15 +38,21 @@ enum Commands {
         /// Optional private competition UUID
         #[arg(long)]
         competition_id: Option<String>,
+        /// Strategy version: v3 (DCFR+RNR, default) or v2 (heuristic EV)
+        #[arg(long, value_enum, default_value_t = StrategyArg::V3)]
+        strategy: StrategyArg,
     },
     /// Run high-speed 6-max self-play simulation against OpenPoker archetypes
     Sim {
         /// Number of hands to simulate
         #[arg(long, default_value_t = 3000)]
         hands: usize,
-        /// Table preset: mixed, fish, sharks
+        /// Table preset: mixed, fish, sharks, v3-vs-v2
         #[arg(long, value_enum, default_value_t = TableArg::Mixed)]
         table: TableArg,
+        /// Strategy version for hero seat: v3 (DCFR+RNR) or v2 (heuristic EV)
+        #[arg(long, value_enum, default_value_t = StrategyArg::V3)]
+        strategy: StrategyArg,
         /// Random seed
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -68,6 +75,27 @@ enum TableArg {
     Mixed,
     Fish,
     Sharks,
+    V3VsV2,
+    V3VsV1,
+    V2VsV1,
+    V1V2V3,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum StrategyArg {
+    V1,
+    V2,
+    V3,
+}
+
+impl From<StrategyArg> for StrategyVersion {
+    fn from(s: StrategyArg) -> Self {
+        match s {
+            StrategyArg::V1 => StrategyVersion::V1Original,
+            StrategyArg::V2 => StrategyVersion::V2Heuristic,
+            StrategyArg::V3 => StrategyVersion::V3Dcfr,
+        }
+    }
 }
 
 #[tokio::main]
@@ -86,6 +114,7 @@ async fn main() -> Result<()> {
             buy_in,
             max_hands,
             competition_id,
+            strategy,
         } => {
             let api_key = std::env::var("OPENPOKER_API_KEY")
                 .or_else(|_| std::env::var("OPEN_POKER_API_KEY"))
@@ -97,18 +126,24 @@ async fn main() -> Result<()> {
                 fixed_buy_in: buy_in,
                 max_hands,
                 competition_id,
+                strategy: strategy.into(),
             };
             run_live_bot(cfg).await?;
         }
 
-        Commands::Sim { hands, table, seed } => {
+        Commands::Sim { hands, table, strategy, seed } => {
             let preset = match table {
                 TableArg::Mixed => SimTablePreset::MixedOpenPoker,
                 TableArg::Fish => SimTablePreset::FishFeast,
                 TableArg::Sharks => SimTablePreset::SharkTank,
+                TableArg::V3VsV2 => SimTablePreset::V3VsV2,
+                TableArg::V3VsV1 => SimTablePreset::V3VsV1,
+                TableArg::V2VsV1 => SimTablePreset::V2VsV1,
+                TableArg::V1V2V3 => SimTablePreset::V1V2V3,
             };
-            let rep = run_simulation(hands, preset, seed);
-            println!("\n=== DOPPIO 6-MAX ARENA REPORT ({:?}) ===", preset);
+            let strat: StrategyVersion = strategy.into();
+            let rep = run_simulation(hands, preset, strat, seed);
+            println!("\n=== DOPPIO {} 6-MAX ARENA REPORT ({:?}) ===", strat.label(), preset);
             println!(
                 "Hands: {} | Elapsed: {:.2}s ({:.0} hands/sec) | Avg Decision: {:.3} ms",
                 rep.hands,

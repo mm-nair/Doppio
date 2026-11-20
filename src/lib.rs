@@ -1,4 +1,5 @@
 pub mod cards;
+pub mod cfr;
 pub mod db;
 pub mod engine;
 pub mod equity;
@@ -9,3 +10,4 @@ pub mod protocol;
 pub mod range;
 pub mod sim;
 pub mod solver;
+pub mod solver_v1;
