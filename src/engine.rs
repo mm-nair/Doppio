@@ -391,7 +391,10 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         };
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(20),
+            Duration::from_secs(20),
+        );
         let mut rejoin_tick = tokio::time::interval(Duration::from_secs(1));
 
         loop {
@@ -696,12 +699,10 @@ fn handle_ws_message(
             if state.leaving_for_shutdown || shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 // Already off-table; main loop will exit cleanly.
             } else {
-                let avail = state.chip_balance.max(1_000);
-                let buy_in = cfg
-                    .fixed_buy_in
-                    .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
-                state.in_lobby = true;
-                out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+                // Brief 2s pause so server finishes table teardown before we call join_lobby
+                // (prevents transient `already_seated` race on table_closed).
+                state.in_lobby = false;
+                state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
 
@@ -897,6 +898,9 @@ fn handle_ws_message(
                             "table_id": tid,
                             "last_table_seq": 0
                         }));
+                    } else if state.table_id.is_none() && !state.leaving_for_shutdown {
+                        // Server teardown still in flight; retry lobby join in 3s
+                        state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(3));
                     }
                 }
                 "not_at_table" => {

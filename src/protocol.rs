@@ -461,6 +461,9 @@ pub fn assign_positions(active_seats: &[usize], dealer_seat: usize) -> HashMap<u
     let ordered: Vec<usize> = (0..n).map(|i| seats[(btn_idx + i) % n]).collect();
     // ordered[0] = BTN, ordered[1] = SB (or BB in HU), ordered[2] = BB, ...
     match n {
+        1 => {
+            map.insert(ordered[0], Position::Btn);
+        }
         2 => {
             // Standard poker: BTN is SB, other is BB.
             map.insert(ordered[0], Position::Btn);
@@ -488,9 +491,11 @@ pub fn assign_positions(active_seats: &[usize], dealer_seat: usize) -> HashMap<u
             map.insert(ordered[0], Position::Btn);
             map.insert(ordered[1], Position::Sb);
             map.insert(ordered[2], Position::Bb);
-            map.insert(ordered[3], Position::Utg);
-            map.insert(ordered[4], Position::Hj);
-            map.insert(ordered[5], Position::Co);
+            for &seat in &ordered[3..n - 2] {
+                map.insert(seat, Position::Utg);
+            }
+            map.insert(ordered[n - 2], Position::Hj);
+            map.insert(ordered[n - 1], Position::Co);
         }
     }
     map
@@ -525,4 +530,20 @@ pub fn assign_positions_with_blinds(
         }
     }
     assign_positions(active_seats, dealer_seat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_assign_positions_all_sizes_never_panics() {
+        for n in 0..=9usize {
+            let seats: Vec<usize> = (0..n).collect();
+            let pos = assign_positions(&seats, 0);
+            assert_eq!(pos.len(), n);
+        }
+        let one = assign_positions(&[4], 4);
+        assert_eq!(one.get(&4), Some(&Position::Btn));
+    }
 }
