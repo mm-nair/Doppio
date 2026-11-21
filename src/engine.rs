@@ -94,9 +94,13 @@ struct LiveTableState {
     last_event_at: Instant,
 
     // Lifecycle & table-selection state
+    authenticated: bool,
     in_lobby: bool,
     leaving_for_hop: bool,
     leaving_for_shutdown: bool,
+    shutdown_requested_at: Option<Instant>,
+    resync_sent_at: Option<Instant>,
+    unseated_since: Option<Instant>,
     last_bounced_table_id: Option<String>,
     same_table_bounces: u32,
     pending_rejoin_at: Option<Instant>,
@@ -140,9 +144,13 @@ impl LiveTableState {
             current_street_pot_before_bet: 0,
             acted_tokens: HashSet::new(),
             last_event_at: Instant::now(),
+            authenticated: false,
             in_lobby: false,
             leaving_for_hop: false,
             leaving_for_shutdown: false,
+            shutdown_requested_at: None,
+            resync_sent_at: None,
+            unseated_since: None,
             last_bounced_table_id: None,
             same_table_bounces: 0,
             pending_rejoin_at: None,
@@ -150,6 +158,70 @@ impl LiveTableState {
             net_chips_session: 0,
             last_table_ev: 0.0,
             selector,
+        }
+    }
+
+    fn clear_table_state(&mut self) {
+        self.table_id = None;
+        self.hero_seat = None;
+        self.last_table_seq = 0;
+        self.hero_stack = 0;
+        self.hand_id = None;
+        self.hero_cards = None;
+        self.board.clear();
+        self.seats.clear();
+        self.positions.clear();
+        self.preflop_blinds.clear();
+        self.acted_tokens.clear();
+        self.leaving_for_hop = false;
+        self.resync_sent_at = None;
+    }
+
+    /// Reconcile local table state against authoritative REST endpoints before reconnecting.
+    fn reconcile_with_rest(
+        &mut self,
+        active_game: Option<&ActiveGameResponse>,
+        rest_at_table: Option<i64>,
+    ) {
+        match active_game {
+            Some(ag) if !ag.playing || ag.table_id.is_none() => {
+                if let Some(stale) = self.table_id.clone() {
+                    warn!(
+                        stale_table = %stale,
+                        "REST /me/active-game reports no active seat; clearing stale table state"
+                    );
+                    self.clear_table_state();
+                }
+            }
+            Some(ag) => {
+                if let Some(tid) = ag.table_id.clone() {
+                    if self.table_id.as_deref() != Some(tid.as_str()) {
+                        info!(
+                            old_table = ?self.table_id,
+                            new_table = %tid,
+                            seat = ?ag.seat,
+                            "Syncing active table ID from REST /me/active-game"
+                        );
+                        self.clear_table_state();
+                        self.table_id = Some(tid);
+                        self.hero_seat = ag.seat;
+                    }
+                    if let Some(st) = ag.stack_chips {
+                        self.hero_stack = st;
+                    }
+                }
+            }
+            None => {
+                if rest_at_table == Some(0) {
+                    if let Some(stale) = self.table_id.clone() {
+                        warn!(
+                            stale_table = %stale,
+                            "REST /season/me reports at_table=0; clearing stale table state"
+                        );
+                        self.clear_table_state();
+                    }
+                }
+            }
         }
     }
 
@@ -274,6 +346,10 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         db = %cfg.db_path,
         "Starting Doppio live engine"
     );
+    if cfg.strategy == StrategyVersion::V4Trained {
+        let v4m = crate::v4_params::global_v4_models();
+        info!(models = %v4m.summary_line(), "Loaded Doppio V4 trained model bundle");
+    }
 
     // Fetch initial global leaderboard intelligence
     let intel_shared = Arc::new(RwLock::new(EcosystemIntel::default()));
@@ -341,7 +417,15 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
             }
         }
 
-        // Cold-start REST discovery before connecting!
+        // Reset per-connection transient flags before reconnecting
+        state.authenticated = false;
+        state.in_lobby = false;
+        state.resync_sent_at = None;
+        state.pending_rejoin_at = None;
+        state.unseated_since = None;
+
+        // Authoritative REST discovery before connecting (prevents stale table_id zombies!)
+        let mut rest_at_table: Option<i64> = None;
         if let Ok(me) = fetch_season_me(&http, &cfg.api_key).await {
             let unregistered = me.registered == Some(false)
                 || (me.chip_balance == 0 && me.chips_at_table == 0 && me.hands_played == 0);
@@ -352,6 +436,7 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                 me.chip_balance.max(0)
             };
             state.hero_stack = me.chips_at_table.max(0);
+            rest_at_table = Some(me.chips_at_table);
             info!(
                 season = me.season_number,
                 balance = me.chip_balance,
@@ -363,6 +448,7 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         }
 
         let active_game = fetch_active_game(&http, &cfg.api_key).await.ok();
+        state.reconcile_with_rest(active_game.as_ref(), rest_at_table);
 
         let ws_url = match &cfg.competition_id {
             Some(cid) => format!("{}?competition_id={}", WS_URL, cid),
@@ -376,14 +462,24 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         );
 
         info!(url = %ws_url, "Connecting to OpenPoker WebSocket V2...");
-        let ws_conn = tokio_tungstenite::connect_async(req).await;
+        let ws_conn = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await;
         let (ws_stream, _) = match ws_conn {
-            Ok(pair) => {
+            Ok(Ok(pair)) => {
                 backoff_secs = 1;
                 pair
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 warn!(error = %e, retry_secs = backoff_secs, "WebSocket connect failed");
+                sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(20);
+                continue;
+            }
+            Err(_) => {
+                warn!(retry_secs = backoff_secs, "WebSocket connect timed out after 15s");
                 sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(20);
                 continue;
@@ -391,15 +487,76 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         };
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let mut last_ws_rx_at = Instant::now();
+        let mut last_game_msg_at = Instant::now();
         let mut heartbeat = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(20),
-            Duration::from_secs(20),
+            tokio::time::Instant::now() + Duration::from_secs(15),
+            Duration::from_secs(15),
         );
         let mut rejoin_tick = tokio::time::interval(Duration::from_secs(1));
 
         loop {
             tokio::select! {
                 _ = rejoin_tick.tick() => {
+                    // 1. Watchdog: resync_request unanswered (e.g. table already closed/kicked)
+                    if let Some(sent_at) = state.resync_sent_at {
+                        if sent_at.elapsed() >= Duration::from_secs(15) {
+                            warn!(
+                                table_id = ?state.table_id,
+                                "Resync request timed out after 15s with no snapshot; clearing table state and rejoining lobby"
+                            );
+                            state.clear_table_state();
+                            state.in_lobby = false;
+                            if !state.leaving_for_shutdown && !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                                state.pending_rejoin_at = Some(Instant::now());
+                            }
+                        }
+                    }
+
+                    // 2. Watchdog: seated at a table but zero game events for 3 minutes
+                    if state.table_id.is_some()
+                        && state.resync_sent_at.is_none()
+                        && !state.leaving_for_shutdown
+                        && last_game_msg_at.elapsed() >= Duration::from_secs(180)
+                    {
+                        warn!(
+                            table_id = ?state.table_id,
+                            idle_secs = last_game_msg_at.elapsed().as_secs(),
+                            "No table activity for 180s; forcing WS reconnect and REST resync"
+                        );
+                        break;
+                    }
+
+                    // 3. Watchdog: shutdown leave_table stuck on a dead table
+                    if state.leaving_for_shutdown {
+                        if let Some(req_at) = state.shutdown_requested_at {
+                            if req_at.elapsed() >= Duration::from_secs(20) {
+                                warn!("Graceful leave_table timed out during shutdown; exiting");
+                                let _ = ws_tx.close().await;
+                                return Ok(());
+                            }
+                        }
+                    }
+
+                    // 4. Safety net: authenticated, off-table, not in lobby, and no pending rejoin
+                    if state.authenticated
+                        && state.table_id.is_none()
+                        && !state.in_lobby
+                        && state.pending_rejoin_at.is_none()
+                        && !state.leaving_for_shutdown
+                        && !shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let since = *state.unseated_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(8) {
+                            warn!("Bot idle off-table and not in lobby; scheduling automatic lobby rejoin");
+                            state.unseated_since = None;
+                            state.pending_rejoin_at = Some(Instant::now());
+                        }
+                    } else {
+                        state.unseated_since = None;
+                    }
+
+                    // 5. Execute scheduled lobby rejoin
                     if let Some(due) = state.pending_rejoin_at {
                         if Instant::now() >= due && state.table_id.is_none() && !state.in_lobby && !state.leaving_for_shutdown {
                             state.pending_rejoin_at = None;
@@ -407,29 +564,57 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                             let buy_in = cfg
                                 .fixed_buy_in
                                 .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
-                            info!(buy_in, balance = avail, "Rejoining lobby after anti-boomerang pause");
+                            info!(buy_in, balance = avail, "Rejoining matchmaking lobby");
                             state.in_lobby = true;
-                            let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "join_lobby", "buy_in": buy_in})).await;
+                            if let Err(e) = send_json(&mut ws_tx, &serde_json::json!({"type": "join_lobby", "buy_in": buy_in})).await {
+                                warn!(error = %e, "Failed sending join_lobby; reconnecting");
+                                break;
+                            }
+                            let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "set_auto_rebuy", "enabled": true})).await;
                         }
                     }
                 }
                 _ = heartbeat.tick() => {
                     if shutdown.load(std::sync::atomic::Ordering::SeqCst) && !state.leaving_for_shutdown {
                         state.leaving_for_shutdown = true;
+                        state.shutdown_requested_at = Some(Instant::now());
                         if state.table_id.is_some() {
                             let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "leave_table"})).await;
                         } else {
                             break;
                         }
                     }
-                    if let Err(e) = ws_tx.send(Message::Ping(vec![])).await {
-                        warn!(error = %e, "Ping failed; reconnecting");
+                    // Detect half-open / dead TCP connections in <= 45s instead of waiting ~17m for OS TCP timeout!
+                    if last_ws_rx_at.elapsed() >= Duration::from_secs(45) {
+                        warn!(
+                            silence_secs = last_ws_rx_at.elapsed().as_secs(),
+                            "WS connection stalled (no frames/pongs received); forcing reconnect"
+                        );
                         break;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        ws_tx.send(Message::Ping(vec![])),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            warn!(error = %e, "Ping failed; reconnecting");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!("Ping send timed out after 10s; reconnecting");
+                            break;
+                        }
                     }
                 }
                 maybe_msg = ws_rx.next() => {
                     let msg = match maybe_msg {
-                        Some(Ok(m)) => m,
+                        Some(Ok(m)) => {
+                            last_ws_rx_at = Instant::now();
+                            m
+                        }
                         Some(Err(e)) => {
                             warn!(error = %e, "WS stream error; reconnecting");
                             break;
@@ -446,6 +631,7 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                             let _ = ws_tx.send(Message::Pong(p)).await;
                             continue;
                         }
+                        Message::Pong(_) => continue,
                         Message::Close(frame) => {
                             warn!(?frame, "Received WS close frame");
                             break;
@@ -460,6 +646,7 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                             continue;
                         }
                     };
+                    last_game_msg_at = Instant::now();
 
                     // Track monotonic table_seq
                     if let Some(seq) = v.get("table_seq").and_then(|x| x.as_u64()) {
@@ -530,6 +717,7 @@ fn handle_ws_message(
 
     match msg_type {
         "connected" => {
+            state.authenticated = true;
             state.hero_name = v
                 .get("name")
                 .and_then(|x| x.as_str())
@@ -540,6 +728,7 @@ fn handle_ws_message(
             // Warm reconnect vs cold active-game recovery vs fresh lobby join
             if let Some(tid) = state.table_id.clone() {
                 info!(table_id = %tid, last_seq = state.last_table_seq, "Warm resyncing existing table");
+                state.resync_sent_at = Some(Instant::now());
                 out.push(serde_json::json!({
                     "type": "resync_request",
                     "table_id": tid,
@@ -553,6 +742,7 @@ fn handle_ws_message(
                     state.hero_stack = st;
                 }
                 info!(table_id = %tid, seat = ?ag.seat, "Cold-start resyncing active table");
+                state.resync_sent_at = Some(Instant::now());
                 out.push(serde_json::json!({
                     "type": "resync_request",
                     "table_id": tid,
@@ -581,6 +771,7 @@ fn handle_ws_message(
             state.in_lobby = false;
             state.leaving_for_hop = false;
             state.pending_rejoin_at = None;
+            state.resync_sent_at = None;
             let new_tid = v.get("table_id").and_then(|x| x.as_str()).map(String::from);
             if new_tid.is_some() && new_tid == state.last_bounced_table_id {
                 state.same_table_bounces = state.same_table_bounces.saturating_add(1);
@@ -636,9 +827,13 @@ fn handle_ws_message(
                 "Seated at table"
             );
 
-            // Instant bounce on initial join ONLY if it's a pure shark tank before a hand starts
-            if eval.should_leave {
-                info!(reason = %eval.reason, "Bouncing bad table immediately on join");
+            // Instant bounce on initial join if bad table — unless server boomeranged us back twice
+            // onto a playable table (ev >= 18 with at least 1 fish), in which case avoid infinite bounce tax!
+            let suppress_boomerang = state.same_table_bounces >= 2
+                && eval.total_fish_count >= 1
+                && eval.ev_bb_per_100 >= 18.0;
+            if eval.should_leave && !suppress_boomerang {
+                info!(reason = %eval.reason, bounces = state.same_table_bounces, "Bouncing bad table immediately on join");
                 state.leaving_for_hop = true;
                 state.selector.record_hop();
                 out.push(serde_json::json!({"type": "leave_table"}));
@@ -667,18 +862,19 @@ fn handle_ws_message(
                 if Some(seat) == state.hero_seat {
                     info!(reason = %reason, "Hero left table");
                     let left_tid = state.table_id.clone();
+                    let was_hop = state.leaving_for_hop;
                     state.chip_balance += state.hero_stack;
-                    state.hero_stack = 0;
-                    state.table_id = None;
-                    state.hero_seat = None;
-                    state.seats.clear();
-                    if state.leaving_for_hop && !state.leaving_for_shutdown {
-                        state.leaving_for_hop = false;
+                    state.clear_table_state();
+                    state.in_lobby = false;
+                    if was_hop && !state.leaving_for_shutdown {
                         state.last_bounced_table_id = left_tid;
                         // Anti-boomerang pause: let another bot fill the bad seat so matchmaker rotates us to a fresh table!
-                        let wait_secs = (5 + (state.same_table_bounces as u64) * 7).min(20);
+                        let wait_secs = (7 + (state.same_table_bounces as u64) * 8).min(25);
                         info!(wait_secs, same_bounces = state.same_table_bounces, "Pausing before lobby rejoin to avoid same-table boomerang");
                         state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(wait_secs));
+                    } else if !state.leaving_for_shutdown && !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                        warn!(reason = %reason, "Hero removed from table unexpectedly; scheduling lobby rejoin");
+                        state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(3));
                     }
                 } else {
                     state.seats.remove(&seat);
@@ -690,11 +886,7 @@ fn handle_ws_message(
             let reason = v.get("reason").and_then(|x| x.as_str()).unwrap_or("closed");
             info!(reason = %reason, "Table closed");
             state.chip_balance += state.hero_stack;
-            state.hero_stack = 0;
-            state.table_id = None;
-            state.hero_seat = None;
-            state.seats.clear();
-            state.leaving_for_hop = false;
+            state.clear_table_state();
 
             if state.leaving_for_shutdown || shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 // Already off-table; main loop will exit cleanly.
@@ -707,6 +899,7 @@ fn handle_ws_message(
         }
 
         "hand_start" => {
+            state.resync_sent_at = None;
             let hand_id = v
                 .get("hand_id")
                 .and_then(|x| x.as_str())
@@ -770,12 +963,14 @@ fn handle_ws_message(
         }
 
         "table_state" => {
+            state.resync_sent_at = None;
             if let Ok(ts) = serde_json::from_value::<TableStateMsg>(v.clone()) {
                 apply_table_state(&ts, state, book, intel_shared, cfg, &mut out);
             }
         }
 
         "resync_response" => {
+            state.resync_sent_at = None;
             // Apply replayed events first, THEN install authoritative snapshot!
             if let Some(events) = v.get("replayed_events").and_then(|x| x.as_array()) {
                 for ev in events {
@@ -807,6 +1002,7 @@ fn handle_ws_message(
         }
 
         "your_turn" => {
+            state.resync_sent_at = None;
             if let Some(payload) = handle_your_turn(v, state, book, intel_shared, cfg) {
                 out.push(payload);
             }
@@ -893,6 +1089,7 @@ fn handle_ws_message(
                     state.in_lobby = false;
                     if let Some(tid) = v.get("table_id").and_then(|x| x.as_str()) {
                         state.table_id = Some(tid.to_string());
+                        state.resync_sent_at = Some(Instant::now());
                         out.push(serde_json::json!({
                             "type": "resync_request",
                             "table_id": tid,
@@ -904,15 +1101,10 @@ fn handle_ws_message(
                     }
                 }
                 "not_at_table" => {
-                    state.table_id = None;
-                    state.hero_seat = None;
-                    if state.leaving_for_hop && !state.leaving_for_shutdown {
-                        state.leaving_for_hop = false;
-                        let buy_in = cfg
-                            .fixed_buy_in
-                            .unwrap_or_else(|| TableSelector::optimal_buy_in(state.chip_balance));
-                        state.in_lobby = true;
-                        out.push(serde_json::json!({"type": "join_lobby", "buy_in": buy_in}));
+                    state.clear_table_state();
+                    state.in_lobby = false;
+                    if !state.leaving_for_shutdown && !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                        state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(2));
                     }
                 }
                 "insufficient_funds" => {
@@ -1098,8 +1290,11 @@ fn process_player_action(
         match street {
             Street::Preflop => match action_str {
                 "fold" => {
-                    if state.preflop_raises == 1 && matches!(pos, Position::Sb | Position::Bb) {
-                        prof.fold_to_steal.record(true);
+                    if state.preflop_raises == 1 {
+                        prof.three_bet.record(false);
+                        if matches!(pos, Position::Sb | Position::Bb) {
+                            prof.fold_to_steal.record(true);
+                        }
                     }
                     if let Some(tr) = state.seats.get(&seat) {
                         if tr.pfr && state.preflop_raises >= 2 {
@@ -1114,8 +1309,11 @@ fn process_player_action(
                                 prof.limp.record(true);
                             }
                         }
-                    } else if state.preflop_raises == 1 && matches!(pos, Position::Sb | Position::Bb) {
-                        prof.fold_to_steal.record(false);
+                    } else if state.preflop_raises == 1 {
+                        prof.three_bet.record(false);
+                        if matches!(pos, Position::Sb | Position::Bb) {
+                            prof.fold_to_steal.record(false);
+                        }
                     } else if let Some(tr) = state.seats.get(&seat) {
                         if tr.pfr && state.preflop_raises >= 2 {
                             prof.fold_to_3bet.record(false);
@@ -1677,6 +1875,7 @@ fn handle_hand_result(
         && !state.leaving_for_shutdown
     {
         state.leaving_for_shutdown = true;
+        state.shutdown_requested_at = Some(Instant::now());
         info!("Sending leave_table for clean cash-out");
         out.push(serde_json::json!({"type": "leave_table"}));
     } else if eval.should_leave && !state.leaving_for_hop {
@@ -1731,4 +1930,98 @@ fn hash_seed(hand_id: &str, a: u64, b: u64) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h ^ a.wrapping_mul(0x9E3779B97F4A7C15) ^ b.wrapping_mul(0xBF58476D1CE4E5B9)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> BotConfig {
+        BotConfig {
+            api_key: String::new(),
+            db_path: ":memory:".to_string(),
+            table_select: true,
+            fixed_buy_in: None,
+            max_hands: None,
+            competition_id: None,
+            strategy: StrategyVersion::V3Dcfr,
+        }
+    }
+
+    #[test]
+    fn reconcile_clears_stale_table_when_rest_unseated() {
+        let mut st = LiveTableState::new(true);
+        st.table_id = Some("dead-table-1".to_string());
+        st.hero_seat = Some(2);
+        st.last_table_seq = 1027765;
+
+        let ag = ActiveGameResponse {
+            playing: false,
+            table_id: None,
+            seat: None,
+            stack_chips: None,
+        };
+        st.reconcile_with_rest(Some(&ag), Some(0));
+        assert!(st.table_id.is_none());
+        assert!(st.hero_seat.is_none());
+        assert_eq!(st.last_table_seq, 0);
+
+        // Fallback when /me/active-game fails but /season/me reports at_table=0
+        st.table_id = Some("dead-table-2".to_string());
+        st.reconcile_with_rest(None, Some(0));
+        assert!(st.table_id.is_none());
+    }
+
+    #[test]
+    fn not_at_table_and_unexpected_kick_schedule_rejoin() {
+        let cfg = test_cfg();
+        let db = DoppioDb::open(":memory:").unwrap();
+        let mut book = OpponentBook::default();
+        let intel = Arc::new(RwLock::new(EcosystemIntel::default()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // 1. not_at_table when NOT hopping must clear table_id and schedule rejoin
+        let mut st = LiveTableState::new(true);
+        st.table_id = Some("stale-tid".to_string());
+        st.hero_seat = Some(1);
+        let err_msg = serde_json::json!({"type": "error", "code": "not_at_table", "message": "not seated"});
+        let _ = handle_ws_message("error", &err_msg, &mut st, &mut book, &db, &intel, &cfg, None, &shutdown);
+        assert!(st.table_id.is_none());
+        assert!(st.pending_rejoin_at.is_some());
+
+        // 2. Unexpected player_left (e.g. server timeout kick) must also schedule rejoin
+        let mut st2 = LiveTableState::new(true);
+        st2.table_id = Some("live-tid".to_string());
+        st2.hero_seat = Some(3);
+        st2.hero_stack = 2000;
+        let kick_msg = serde_json::json!({"type": "player_left", "seat": 3, "reason": "timeout"});
+        let _ = handle_ws_message("player_left", &kick_msg, &mut st2, &mut book, &db, &intel, &cfg, None, &shutdown);
+        assert!(st2.table_id.is_none());
+        assert!(st2.pending_rejoin_at.is_some());
+        assert_eq!(st2.chip_balance, 7_000);
+    }
+
+    #[test]
+    fn connected_resync_tracks_and_clears_watchdog() {
+        let cfg = test_cfg();
+        let db = DoppioDb::open(":memory:").unwrap();
+        let mut book = OpponentBook::default();
+        let intel = Arc::new(RwLock::new(EcosystemIntel::default()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut st = LiveTableState::new(true);
+        st.table_id = Some("active-tid".to_string());
+        st.last_table_seq = 42;
+
+        let conn_msg = serde_json::json!({"type": "connected", "name": "Doppio"});
+        let out = handle_ws_message("connected", &conn_msg, &mut st, &mut book, &db, &intel, &cfg, None, &shutdown);
+        assert!(st.authenticated);
+        assert!(st.resync_sent_at.is_some());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["type"], "resync_request");
+
+        let resync_msg = serde_json::json!({"type": "resync_response", "replayed_events": []});
+        let _ = handle_ws_message("resync_response", &resync_msg, &mut st, &mut book, &db, &intel, &cfg, None, &shutdown);
+        assert!(st.resync_sent_at.is_none());
+    }
 }

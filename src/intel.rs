@@ -316,10 +316,13 @@ impl TableSelector {
             // Seats 4,5 (immediately to our RIGHT) act BEFORE us most often -> +22% EV bonus!
             // Seats 1,2 (immediately to our LEFT) have position on us!
             let cw_dist = (opp.seat + 6 - hero_seat) % 6;
-            let fish_pos_mult = match cw_dist {
-                4 | 5 => 1.22,
-                3 => 1.05,
-                _ => 0.90,
+            // Right seats (4,5) = postflop IP advantage (+22%).
+            // Immediate left seats (1,2) for NoCodeFish = 80%-fold blind-steal ATM (+14% under V5)!
+            let fish_pos_mult = match (macro_class, cw_dist) {
+                (_, 4 | 5) => 1.22,
+                (MacroClass::NoCodeFish, 1 | 2) => 1.14,
+                (_, 3) => 1.05,
+                _ => 0.92,
             };
             let shark_pos_mult = match cw_dist {
                 1 | 2 => 1.25, // shark on our left is worst
@@ -435,15 +438,15 @@ impl TableSelector {
                     hero_stack, total_fish_chips
                 );
             }
-            // Rule 3A: Negative / Zero EV Table Trap (even with 1 weak fish outweighed by sharks!)
-            else if opponents.len() >= 3 && ev_bb_per_100 < 4.0 {
+            // Rule 3A: Negative / Low-EV Table Trap (live V4 lost -135 BB/100 on EV 0..39 tables!)
+            else if opponents.len() >= 3 && ev_bb_per_100 < 12.0 {
                 should_leave = true;
                 reason = format!(
                     "neg_ev(ev={:.1},fish={},sharks={})",
                     ev_bb_per_100, total_fish_count, shark_count
                 );
             }
-            // Rule 3B: Low Table EV (better fish tables exist!)
+            // Rule 3B: Low Table EV (better whale tables exist!)
             else if opponents.len() >= 4 && ev_bb_per_100 < threshold && no_code_fish_count == 0 {
                 should_leave = true;
                 reason = format!(
@@ -451,7 +454,7 @@ impl TableSelector {
                     ev_bb_per_100, threshold, total_fish_count, shark_count
                 );
             } else if opponents.len() >= 4
-                && ev_bb_per_100 < (threshold * 0.65)
+                && ev_bb_per_100 < (threshold * 0.85).max(36.0)
                 && total_fish_count <= 1
                 && shark_count >= 2
             {

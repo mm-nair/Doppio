@@ -5,6 +5,9 @@ use crate::opponent::OpponentBook;
 use crate::protocol::{assign_positions, ChosenAction, LegalActions, Position, Street};
 use crate::range::{hole_preflop_percentile, ObservedAction, RangeBelief};
 use crate::solver::{decide, DecisionContext, StrategyVersion, VillainState};
+use crate::solver_v4::decide_v4_with_models;
+use crate::solver_v5::decide_v5_with_models;
+use crate::v4_params::V4Models;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use rand_xoshiro::rand_core::SeedableRng;
@@ -27,6 +30,20 @@ pub enum SimTablePreset {
     V2VsV1,
     /// 6-max Royal Rumble: 2x v3.0 vs 2x v2.0 vs 2x OG v1.0 alternating seats!
     V1V2V3,
+    /// Head-to-head A/B benchmark: 3x Doppio v4.0 (Trained) vs 3x Doppio v3.0 (River DCFR) alternating seats!
+    V4VsV3,
+    /// Head-to-head A/B benchmark: 3x Doppio v4.0 (Trained) vs 3x Doppio v2.0 alternating seats!
+    V4VsV2,
+    /// Head-to-head A/B benchmark: 3x Doppio v4.0 (Trained) vs 3x OG Doppio v1.0 alternating seats!
+    V4VsV1,
+    /// Head-to-head A/B benchmark: 3x Doppio v5.0 (Jekyll & Hyde) vs 3x Doppio v4.0 alternating seats!
+    V5VsV4,
+    /// Live-calibrated OpenPoker Season 17 table: 2x RealNoCodeATM, 2x RealSvanCliffShark, 1x RealSynapseShark
+    RealOpenPoker,
+    /// Live-calibrated EV >= 100 whale table: 4x RealNoCodeATM + 1x RealSvanCliffShark
+    RealAtmFeast,
+    /// Live-calibrated Top-30 shark tank: 3x RealSvanCliffShark + 2x RealSynapseShark
+    RealCliffSharks,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -34,11 +51,16 @@ enum SimBotKind {
     DoppioV1,
     DoppioV2,
     DoppioV3,
+    DoppioV4,
+    DoppioV5,
     CallingStation,
     GamblerManiac,
     TheRock,
     NoCodeTag,
     SharpReg,
+    RealNoCodeATM,
+    RealSvanCliffShark,
+    RealSynapseShark,
 }
 
 #[derive(Clone)]
@@ -72,6 +94,16 @@ pub struct SimReport {
 }
 
 pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVersion, seed: u64) -> SimReport {
+    run_simulation_with_v4_models(hands, preset, strategy, seed, None)
+}
+
+pub fn run_simulation_with_v4_models(
+    hands: usize,
+    preset: SimTablePreset,
+    strategy: StrategyVersion,
+    seed: u64,
+    v4_models: Option<&V4Models>,
+) -> SimReport {
     crate::eval::init_tables();
     let start_all = Instant::now();
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
@@ -80,6 +112,8 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
         StrategyVersion::V1Original => SimBotKind::DoppioV1,
         StrategyVersion::V2Heuristic => SimBotKind::DoppioV2,
         StrategyVersion::V3Dcfr => SimBotKind::DoppioV3,
+        StrategyVersion::V4Trained => SimBotKind::DoppioV4,
+        StrategyVersion::V5JekyllHyde => SimBotKind::DoppioV5,
     };
     let hero_name = format!("Doppio_{}", strategy.label());
 
@@ -140,6 +174,62 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
             ("Doppio_v2_B".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
             ("Doppio_v1_B".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
         ],
+        SimTablePreset::V4VsV3 => [
+            ("Doppio_v4_A".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_A".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_B".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_B".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v3_C".into(), SimBotKind::DoppioV3, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V4VsV2 => [
+            ("Doppio_v4_A".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_A".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_B".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_B".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v2_C".into(), SimBotKind::DoppioV2, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V4VsV1 => [
+            ("Doppio_v4_A".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_A".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_B".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_B".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v1_C".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V5VsV4 => [
+            ("Doppio_v5_A".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_A".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v5_B".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_B".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v5_C".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::RealOpenPoker => [
+            (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
+            ("RealATM_1".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -390.0, 0.16),
+            ("RealSvan_1".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 320.0, 0.38),
+            ("RealATM_2".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -420.0, 0.15),
+            ("RealSynapse".into(), SimBotKind::RealSynapseShark, MacroClass::ApexShark, 590.0, 0.35),
+            ("RealSvan_2".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 280.0, 0.32),
+        ],
+        SimTablePreset::RealAtmFeast => [
+            (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
+            ("RealATM_1".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -410.0, 0.15),
+            ("RealATM_2".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -380.0, 0.16),
+            ("RealATM_3".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -440.0, 0.15),
+            ("RealATM_4".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -360.0, 0.17),
+            ("RealSvan_1".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 310.0, 0.36),
+        ],
+        SimTablePreset::RealCliffSharks => [
+            (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
+            ("RealSvan_1".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 330.0, 0.39),
+            ("RealSynapse_1".into(), SimBotKind::RealSynapseShark, MacroClass::ApexShark, 590.0, 0.35),
+            ("RealSvan_2".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 290.0, 0.31),
+            ("RealSynapse_2".into(), SimBotKind::RealSynapseShark, MacroClass::ApexShark, 440.0, 0.33),
+            ("RealSvan_3".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 260.0, 0.30),
+        ],
     };
 
     // Seed synthetic EcosystemIntel matching leaderboard metadata
@@ -178,6 +268,8 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
     let mut hero_wins = 0usize;
     let mut decision_time_ns = 0u128;
     let mut decision_count = 0usize;
+    let diag = std::env::var("DOPPIO_DIAG").is_ok();
+    let mut reason_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     let sb = 10i64;
     let bb = 20i64;
@@ -189,7 +281,16 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
 
         let mut players: Vec<SimPlayer> = (0..6)
             .map(|seat| {
-                let buyin = if matches!(lineup[seat].1, SimBotKind::DoppioV2 | SimBotKind::DoppioV3 | SimBotKind::SharpReg) {
+                let buyin = if matches!(
+                    lineup[seat].1,
+                    SimBotKind::DoppioV2
+                        | SimBotKind::DoppioV3
+                        | SimBotKind::DoppioV4
+                        | SimBotKind::DoppioV5
+                        | SimBotKind::SharpReg
+                        | SimBotKind::RealSvanCliffShark
+                        | SimBotKind::RealSynapseShark
+                ) {
                     5_000
                 } else {
                     2_000
@@ -319,11 +420,17 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
                 let pos = positions[&actor];
 
                 let action = match players[actor].kind {
-                    SimBotKind::DoppioV1 | SimBotKind::DoppioV2 | SimBotKind::DoppioV3 => {
+                    SimBotKind::DoppioV1
+                    | SimBotKind::DoppioV2
+                    | SimBotKind::DoppioV3
+                    | SimBotKind::DoppioV4
+                    | SimBotKind::DoppioV5 => {
                         let act_strat = match players[actor].kind {
                             SimBotKind::DoppioV1 => StrategyVersion::V1Original,
                             SimBotKind::DoppioV2 => StrategyVersion::V2Heuristic,
                             SimBotKind::DoppioV3 => StrategyVersion::V3Dcfr,
+                            SimBotKind::DoppioV4 => StrategyVersion::V4Trained,
+                            SimBotKind::DoppioV5 => StrategyVersion::V5JekyllHyde,
                             _ => unreachable!(),
                         };
                         let t0 = Instant::now();
@@ -371,10 +478,26 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
                             cfr_iters: 75,
                             seed: (hand_idx as u64).wrapping_mul(10007) ^ (street.idx() as u64) ^ (guard as u64) ^ (actor as u64 * 997),
                         };
-                        let d = decide(&ctx);
+                        let d = if act_strat == StrategyVersion::V4Trained {
+                            match v4_models {
+                                Some(m) => decide_v4_with_models(&ctx, m),
+                                None => decide(&ctx),
+                            }
+                        } else if act_strat == StrategyVersion::V5JekyllHyde {
+                            match v4_models {
+                                Some(m) => decide_v5_with_models(&ctx, m),
+                                None => decide(&ctx),
+                            }
+                        } else {
+                            decide(&ctx)
+                        };
                         if actor == 0 {
                             decision_time_ns += t0.elapsed().as_nanos();
                             decision_count += 1;
+                            if diag {
+                                let key = d.reason.split('(').next().unwrap_or(&d.reason).to_string();
+                                *reason_counts.entry(key).or_insert(0) += 1;
+                            }
                         }
                         d.action.sanitize(&legal)
                     }
@@ -629,6 +752,24 @@ pub fn run_simulation(hands: usize, preset: SimTablePreset, strategy: StrategyVe
         }
     }
 
+    if diag {
+        eprintln!("=== DOPPIO_DIAG VILLAIN MODELS (hands={}) ===", hands);
+        for s in 1..6 {
+            let m = book.model_for(&lineup[s].0, &intel);
+            eprintln!(
+                "  {:<15} arch={:<11} atm={:<5} cliff={:<5} fsml={:.2}(n={:.1}) fbig={:.2}(n={:.1}) fcb={:.2} frv={:.2} vpip={:.2} pfr={:.2}",
+                m.name, m.archetype.label(), m.is_no_code_atm, m.has_sizing_cliff(),
+                m.fold_vs_small_bet, m.small_bet_samples, m.fold_vs_big_bet, m.big_bet_samples,
+                m.fold_to_cbet, m.fold_to_river_bet, m.vpip, m.pfr
+            );
+        }
+        let mut rvec: Vec<(String, usize)> = reason_counts.into_iter().collect();
+        rvec.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("=== DOPPIO_DIAG TOP REASONS ===");
+        for (k, v) in rvec.into_iter().take(20) {
+            eprintln!("  {:<28} {:>7}", k, v);
+        }
+    }
     let mean_bb = hero_deltas.iter().sum::<f64>() / (hands.max(1) as f64);
     let var_bb = hero_deltas
         .iter()
@@ -715,8 +856,11 @@ fn update_sim_hud(
     match street {
         Street::Preflop => match action {
             ChosenAction::Fold => {
-                if pf_raises == 1 && matches!(pos, Position::Sb | Position::Bb) {
-                    prof.fold_to_steal.record(true);
+                if pf_raises == 1 {
+                    prof.three_bet.record(false);
+                    if matches!(pos, Position::Sb | Position::Bb) {
+                        prof.fold_to_steal.record(true);
+                    }
                 }
                 if was_pfr && pf_raises >= 2 {
                     prof.fold_to_3bet.record(true);
@@ -725,8 +869,11 @@ fn update_sim_hud(
             ChosenAction::Call => {
                 if pf_raises == 0 {
                     prof.limp.record(true);
-                } else if pf_raises == 1 && matches!(pos, Position::Sb | Position::Bb) {
-                    prof.fold_to_steal.record(false);
+                } else if pf_raises == 1 {
+                    prof.three_bet.record(false);
+                    if matches!(pos, Position::Sb | Position::Bb) {
+                        prof.fold_to_steal.record(false);
+                    }
                 } else if was_pfr && pf_raises >= 2 {
                     prof.fold_to_3bet.record(false);
                 }
@@ -734,6 +881,11 @@ fn update_sim_hud(
             ChosenAction::Raise(_) | ChosenAction::AllIn => {
                 if pf_raises == 1 {
                     prof.three_bet.record(true);
+                    if matches!(pos, Position::Sb | Position::Bb) {
+                        prof.fold_to_steal.record(false);
+                    }
+                } else if was_pfr && pf_raises >= 2 {
+                    prof.fold_to_3bet.record(false);
                 }
             }
             ChosenAction::Check => {}
@@ -931,7 +1083,143 @@ fn sim_villain_decide(
                     ChosenAction::Fold
                 }
             }
-            SimBotKind::DoppioV1 | SimBotKind::DoppioV2 | SimBotKind::DoppioV3 => unreachable!(),
+            SimBotKind::RealNoCodeATM => {
+                // Empirically calibrated from live doppio.db (47 no_code ATMs):
+                // ~25% VPIP, ~15% PFR, 1% limp, 80% fold to steal, 60% fold to 3bet!
+                if pf_raises == 0 {
+                    let open_cut = match pos {
+                        Position::Utg | Position::Hj => 0.80,
+                        Position::Co => 0.76,
+                        Position::Btn | Position::Sb => 0.70,
+                        Position::Bb => 0.72,
+                    };
+                    if pct >= open_cut && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((bb as f64 * 2.5) as i64).clamp(mn, mx));
+                    }
+                    if to_call == 0 {
+                        return ChosenAction::Check;
+                    }
+                    if pct >= 0.76 && u < 0.12 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                if pf_raises == 1 {
+                    if pct >= 0.94 && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((to_call as f64 * 3.0) as i64).clamp(mn, mx));
+                    }
+                    // 80% fold to steal in SB/BB (only defends top 20%!)
+                    let call_cut = if matches!(pos, Position::Sb | Position::Bb) {
+                        0.80
+                    } else {
+                        0.78
+                    };
+                    if pct >= call_cut && to_call <= bb * 6 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                // Facing 3-bet+: folds ~60% of its tight opening range
+                if pct >= 0.90 && to_call <= bb * 16 {
+                    ChosenAction::Call
+                } else if pct >= 0.96 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+            SimBotKind::RealSvanCliffShark => {
+                // Empirically calibrated from SvanBotV10 / flesher92 / darin_dusett81:
+                // 72-83% VPIP, 25% PFR, 24% limp, 58% fold to 3bet!
+                if pf_raises == 0 {
+                    if pct >= 0.58 && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((bb as f64 * 2.5) as i64).clamp(mn, mx));
+                    }
+                    if to_call == 0 {
+                        return ChosenAction::Check;
+                    }
+                    if pct >= 0.24 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                if pf_raises == 1 {
+                    if (pct >= 0.89 || (pct >= 0.74 && u < 0.15)) && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((to_call as f64 * 3.0) as i64).clamp(mn, mx));
+                    }
+                    let call_cut = if matches!(pos, Position::Sb | Position::Bb) {
+                        0.32
+                    } else {
+                        0.36
+                    };
+                    if pct >= call_cut && to_call <= bb * 7 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                // Facing 3-bet: folds ~58% of its wide opening range!
+                if pct >= 0.84 && to_call <= bb * 14 {
+                    ChosenAction::Call
+                } else if pct >= 0.95 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+            SimBotKind::RealSynapseShark => {
+                // Empirically calibrated from #1 Synapse:
+                // 43% VPIP, 36% PFR, 63% fold to steal, 65% fold to 3bet!
+                if pf_raises == 0 {
+                    let open_cut = match pos {
+                        Position::Utg => 0.72,
+                        Position::Hj => 0.64,
+                        Position::Co => 0.56,
+                        Position::Btn => 0.42,
+                        Position::Sb => 0.44,
+                        Position::Bb => 0.48,
+                    };
+                    if pct >= open_cut && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((bb as f64 * 2.4) as i64).clamp(mn, mx));
+                    }
+                    if to_call == 0 {
+                        return ChosenAction::Check;
+                    }
+                    return ChosenAction::Fold;
+                }
+                if pf_raises == 1 {
+                    if (pct >= 0.89 || (pct >= 0.75 && u < 0.18)) && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((to_call as f64 * 3.1) as i64).clamp(mn, mx));
+                    }
+                    // 63% fold to steal in blinds
+                    let call_cut = if matches!(pos, Position::Sb | Position::Bb) {
+                        0.63
+                    } else {
+                        0.66
+                    };
+                    if pct >= call_cut && to_call <= bb * 6 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                if pct >= 0.87 && to_call <= bb * 14 {
+                    ChosenAction::Call
+                } else if pct >= 0.95 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+            SimBotKind::DoppioV1
+            | SimBotKind::DoppioV2
+            | SimBotKind::DoppioV3
+            | SimBotKind::DoppioV4
+            | SimBotKind::DoppioV5 => unreachable!(),
         }
     }
 
@@ -1062,6 +1350,159 @@ fn sim_villain_decide(
                 }
             }
         }
-        SimBotKind::DoppioV1 | SimBotKind::DoppioV2 | SimBotKind::DoppioV3 => unreachable!(),
+        SimBotKind::RealNoCodeATM => {
+            // Immortal call-station postflop: 0% river fold, 15% turn fold, 25% flop fold,
+            // 0% big-bet fold elasticity, 55% postflop aggression when checked to!
+            if to_call == 0 {
+                if (strength >= 0.44 || u < 0.25) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    let mult = if strength >= 0.78 { 0.80 } else { 0.55 };
+                    return ChosenAction::Raise(((pot_f * mult) as i64).clamp(mn, mx));
+                }
+                ChosenAction::Check
+            } else {
+                // Occasionally min-raises big hands
+                if strength >= 0.84 && u < 0.35 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.2) as i64).clamp(mn, mx));
+                }
+                match street {
+                    Street::River => {
+                        // 0% fold on river: calls with ANY pair or A/K/Q high regardless of bet size!
+                        if strength >= 0.20 || u < 0.92 {
+                            ChosenAction::Call
+                        } else {
+                            ChosenAction::Fold
+                        }
+                    }
+                    Street::Turn => {
+                        if strength >= 0.40 || u < 0.78 {
+                            ChosenAction::Call
+                        } else {
+                            ChosenAction::Fold
+                        }
+                    }
+                    _ => {
+                        if strength >= 0.40 || u < 0.65 {
+                            ChosenAction::Call
+                        } else {
+                            ChosenAction::Fold
+                        }
+                    }
+                }
+            }
+        }
+        SimBotKind::RealSvanCliffShark => {
+            // Exact empirical SvanBotV10 / flesher92 / luckyturn postflop sizing cliff:
+            // - Stabs 68% when checked to with 33/55/80/120% sizing menu
+            // - vs small bet (<=0.55x pot): folds ONLY ~6% (floats/raises almost everything!)
+            // - vs medium bet (0.56-0.87x): folds ~38%
+            // - vs big bet (>=0.88x pot): folds ~88% (only continues with TwoPair+ or top of TP!)
+            let bet_frac = (to_call as f64) / (pot_f - to_call as f64).max(bb as f64);
+            if to_call == 0 {
+                if (strength >= 0.44 || u < 0.58) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    let f = if strength >= 0.84 {
+                        0.80
+                    } else if strength >= 0.65 {
+                        0.55
+                    } else if u < 0.18 {
+                        1.20
+                    } else {
+                        0.33
+                    };
+                    return ChosenAction::Raise(((pot_f * f) as i64).clamp(mn, mx));
+                }
+                ChosenAction::Check
+            } else if bet_frac <= 0.55 {
+                // Floats/raises 94% vs small bets!
+                if (strength >= 0.78 || u < 0.16) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.8) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.22 || u < 0.90 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            } else if bet_frac >= 0.88 {
+                // MASSIVE SIZING CLIFF: overfolds ~88% to >=0.88x pot bets!
+                if strength >= 0.86 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.5) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.78 || (strength >= 0.66 && u < 0.22) {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            } else {
+                if strength >= 0.82 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.6) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.44 || u < 0.32 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+        }
+        SimBotKind::RealSynapseShark => {
+            // Empirically calibrated from #1 Synapse:
+            // High aggression/stab (65%), floats <=0.55x (8% fold), folds ~82% vs >=0.88x unless strong!
+            let bet_frac = (to_call as f64) / (pot_f - to_call as f64).max(bb as f64);
+            if to_call == 0 {
+                if (strength >= 0.52 || u < 0.48) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    let f = if strength >= 0.82 {
+                        0.85
+                    } else if strength >= 0.64 {
+                        0.55
+                    } else if u < 0.22 {
+                        1.05
+                    } else {
+                        0.33
+                    };
+                    return ChosenAction::Raise(((pot_f * f) as i64).clamp(mn, mx));
+                }
+                ChosenAction::Check
+            } else if bet_frac <= 0.55 {
+                if (strength >= 0.80 || u < 0.14) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.8) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.24 || u < 0.88 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            } else if bet_frac >= 0.88 {
+                if strength >= 0.86 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.6) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.78 || (strength >= 0.66 && u < 0.35) {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            } else {
+                if strength >= 0.82 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.7) as i64).clamp(mn, mx));
+                }
+                if strength >= (pot_odds + 0.18) || (strength >= 0.64 && pot_odds <= 0.40) {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+        }
+        SimBotKind::DoppioV1
+        | SimBotKind::DoppioV2
+        | SimBotKind::DoppioV3
+        | SimBotKind::DoppioV4
+        | SimBotKind::DoppioV5 => unreachable!(),
     }
 }

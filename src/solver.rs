@@ -17,6 +17,10 @@ pub enum StrategyVersion {
     V2Heuristic,
     /// v3.0: v2 Preflop/Flop/Turn + Live Real-Time Exact River DCFR Subgame Solver with RNR HUD Node-Locking!
     V3Dcfr,
+    /// v4.0: Trained 6-Max Zero-Rake Preflop Blueprint + DeepStack Neural Flop/Turn/River DCFR + CEM Meta-Policy!
+    V4Trained,
+    /// v5.0: Jekyll & Hyde Dual-Regime Exploiter (ATM Min-Steal/0%-Bluff + Shark Sizing-Cliff Inversion + 5 Bug Fixes)!
+    V5JekyllHyde,
 }
 
 impl StrategyVersion {
@@ -25,6 +29,8 @@ impl StrategyVersion {
             StrategyVersion::V1Original => "v1.0",
             StrategyVersion::V2Heuristic => "v2.0",
             StrategyVersion::V3Dcfr => "v3.0",
+            StrategyVersion::V4Trained => "v4.0",
+            StrategyVersion::V5JekyllHyde => "v5.0",
         }
     }
 }
@@ -77,6 +83,12 @@ pub fn decide(ctx: &DecisionContext<'_>) -> DecisionOutput {
     if ctx.strategy == StrategyVersion::V1Original {
         return crate::solver_v1::decide_v1(ctx);
     }
+    if ctx.strategy == StrategyVersion::V4Trained {
+        return crate::solver_v4::decide_v4(ctx);
+    }
+    if ctx.strategy == StrategyVersion::V5JekyllHyde {
+        return crate::solver_v5::decide_v5(ctx);
+    }
     let out = match ctx.street {
         Street::Preflop => decide_preflop(ctx),
         Street::Flop | Street::Turn | Street::River => decide_postflop(ctx),
@@ -90,7 +102,7 @@ pub fn decide(ctx: &DecisionContext<'_>) -> DecisionOutput {
 }
 
 /// Dynamic, position-aware, fish-isolating & shark-balanced Preflop Engine.
-fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
+pub(crate) fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
     let combo = Combo::new(ctx.hole[0], ctx.hole[1]);
     let pct = hole_preflop_percentile(ctx.hole) as f64; // 0.0 (72o) .. 1.0 (AA)
     let (hi, lo) = combo.high_low_ranks();
@@ -497,7 +509,7 @@ fn decide_preflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
 }
 
 /// Multi-Street Exploitative EV Tree & Live DCFR/RNR Subgame Postflop Engine!
-fn decide_postflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
+pub(crate) fn decide_postflop(ctx: &DecisionContext<'_>) -> DecisionOutput {
     // v3.0: Real-Time Discounted CFR + Restricted Nash Response (HUD Node-Locking) on Turn & River HU!
     if ctx.strategy == StrategyVersion::V3Dcfr
         && ctx.cfr_iters > 0

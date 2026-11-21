@@ -60,7 +60,11 @@ impl DoppioDb {
         })?;
         for r in rows {
             if let Ok((key, json)) = r {
-                if let Ok(prof) = serde_json::from_str::<OpponentProfile>(&json) {
+                if let Ok(mut prof) = serde_json::from_str::<OpponentProfile>(&json) {
+                    // Auto-heal legacy v1-v4 corrupted three_bet records where record(false) was missing
+                    if prof.three_bet.opps >= 1.5 && prof.three_bet.hits >= prof.three_bet.opps * 0.985 {
+                        prof.three_bet = crate::opponent::EwmaRate::default();
+                    }
                     book.profiles.insert(key, prof);
                 }
             }

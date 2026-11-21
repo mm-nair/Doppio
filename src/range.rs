@@ -239,12 +239,29 @@ impl RangeBelief {
                     }
                 }
                 ObservedAction::AllIn => {
-                    // Big jam size tightens non-maniacs; maniacs shove wide!
-                    let size_tighten = if pot_frac_or_bb > 40.0 { 0.55 } else { 1.0 };
-                    let jam_w = ((eff_3bet as f64) * 1.15 * size_tighten + model.bluff_freq * 0.25)
-                        .clamp(0.03, 0.55) as f32;
-                    let cut = (1.0 - jam_w).clamp(0.45, 0.975);
-                    sigmoid((s - cut) * 16.0)
+                    // Scale jam tightness smoothly by BB depth so 100-250 BB cold jams represent
+                    // genuine premiums (top 3-7%) instead of hallucinating a top-30% shove range!
+                    let is_maniac = model.archetype == crate::opponent::Archetype::NoCodeManiac
+                        || model.bluff_freq >= 0.42;
+                    let size_tighten = if pot_frac_or_bb > 120.0 {
+                        if is_maniac { 0.36 } else { 0.14 }
+                    } else if pot_frac_or_bb > 60.0 {
+                        if is_maniac { 0.50 } else { 0.26 }
+                    } else if pot_frac_or_bb > 35.0 {
+                        if is_maniac { 0.72 } else { 0.48 }
+                    } else {
+                        1.0
+                    };
+                    let base_3b = (eff_3bet as f64).min(0.22);
+                    let bluff_add = if is_maniac {
+                        model.bluff_freq * 0.24 * size_tighten
+                    } else {
+                        model.bluff_freq * 0.12 * size_tighten
+                    };
+                    let jam_w = (base_3b * 1.05 * size_tighten + bluff_add)
+                        .clamp(0.025, if is_maniac { 0.42 } else { 0.25 }) as f32;
+                    let cut = (1.0 - jam_w).clamp(0.58, 0.978);
+                    sigmoid((s - cut) * 18.0)
                 }
                 ObservedAction::Check => {
                     // Checking BB option or checking through keeps almost all range, slightly capping AA/KK

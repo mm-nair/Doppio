@@ -118,6 +118,22 @@ pub fn rnr_lock_alpha(model: &OpponentModel) -> f64 {
     }
 }
 
+pub fn rnr_lock_alpha_v5(model: &OpponentModel) -> f64 {
+    let sample_conf = ((model.hands_observed as f64) / 20.0).clamp(0.45, 1.0);
+    if model.is_no_code_atm {
+        // Lock 86-92% onto the 0%-river-fold HUD curve so DCFR NEVER bluffs air into immortal ATMs
+        // while computing mathematically optimal nut/TPTK/TwoPair value sizings!
+        return (0.82 + 0.10 * sample_conf).clamp(0.82, 0.92);
+    }
+    if model.has_sizing_cliff() {
+        // Empirical sizing-cliff shark: lock 62-76% onto the piecewise cliff curve so DCFR
+        // naturally bets 0.30x with monsters and 1.05x with blocker air!
+        let cliff_conf = (model.big_bet_samples / 10.0).clamp(0.25, 1.0);
+        return (0.24 + 0.14 * cliff_conf).clamp(0.24, 0.38);
+    }
+    rnr_lock_alpha(model)
+}
+
 /// Solve a Heads-Up River or Turn subgame in real time using Discounted CFR (DCFR)
 /// with Restricted Nash Response (RNR) HUD Node-Locking!
 #[allow(clippy::too_many_arguments)]
@@ -137,6 +153,129 @@ pub fn solve_hu_subgame_cfr(
     legal: &LegalActions,
     iterations: usize,
     seed: u64,
+) -> Option<CfrDecision> {
+    solve_hu_subgame_cfr_impl(
+        street,
+        hole,
+        board,
+        pot,
+        hero_stack,
+        villain_stack,
+        hero_bet_street,
+        _villain_bet_street,
+        hero_is_ip,
+        hero_range,
+        villain_range,
+        villain_model,
+        legal,
+        iterations,
+        seed,
+        false,
+        false,
+    )
+}
+
+/// Doppio V4 Heads-Up River DCFR + RNR solver with expanded station fat-value & polarized overbet/jam tree.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_hu_subgame_cfr_v4(
+    street: Street,
+    hole: [Card; 2],
+    board: &[Card],
+    pot: i64,
+    hero_stack: i64,
+    villain_stack: i64,
+    hero_bet_street: i64,
+    _villain_bet_street: i64,
+    hero_is_ip: bool,
+    hero_range: &RangeBelief,
+    villain_range: &RangeBelief,
+    villain_model: &OpponentModel,
+    legal: &LegalActions,
+    iterations: usize,
+    seed: u64,
+) -> Option<CfrDecision> {
+    solve_hu_subgame_cfr_impl(
+        street,
+        hole,
+        board,
+        pot,
+        hero_stack,
+        villain_stack,
+        hero_bet_street,
+        _villain_bet_street,
+        hero_is_ip,
+        hero_range,
+        villain_range,
+        villain_model,
+        legal,
+        iterations,
+        seed,
+        true,
+        false,
+    )
+}
+
+/// V5 Jekyll & Hyde Heads-Up River DCFR Solver:
+/// Feeds V5's empirical two-regime HUD fold curves (0%-fold ATMs & sizing-cliff sharks) directly into
+/// DCFR's RNR node-locking and bifurcated action tree!
+#[allow(clippy::too_many_arguments)]
+pub fn solve_hu_subgame_cfr_v5(
+    street: Street,
+    hole: [Card; 2],
+    board: &[Card],
+    pot: i64,
+    hero_stack: i64,
+    villain_stack: i64,
+    hero_bet_street: i64,
+    _villain_bet_street: i64,
+    hero_is_ip: bool,
+    hero_range: &RangeBelief,
+    villain_range: &RangeBelief,
+    villain_model: &OpponentModel,
+    legal: &LegalActions,
+    iterations: usize,
+    seed: u64,
+) -> Option<CfrDecision> {
+    solve_hu_subgame_cfr_impl(
+        street,
+        hole,
+        board,
+        pot,
+        hero_stack,
+        villain_stack,
+        hero_bet_street,
+        _villain_bet_street,
+        hero_is_ip,
+        hero_range,
+        villain_range,
+        villain_model,
+        legal,
+        iterations,
+        seed,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_hu_subgame_cfr_impl(
+    street: Street,
+    hole: [Card; 2],
+    board: &[Card],
+    pot: i64,
+    hero_stack: i64,
+    villain_stack: i64,
+    hero_bet_street: i64,
+    _villain_bet_street: i64,
+    hero_is_ip: bool,
+    hero_range: &RangeBelief,
+    villain_range: &RangeBelief,
+    villain_model: &OpponentModel,
+    legal: &LegalActions,
+    iterations: usize,
+    seed: u64,
+    expanded_v4_tree: bool,
+    v5_mode: bool,
 ) -> Option<CfrDecision> {
     if !matches!(street, Street::River | Street::Turn) {
         return None;
@@ -186,10 +325,12 @@ pub fn solve_hu_subgame_cfr(
     let facing_bet = to_call as f64;
     let max_additional_bet = eff_rem.max(0) as f64;
 
-    let any_station = matches!(
-        villain_model.archetype,
-        Archetype::NoCodeStation | Archetype::SelfHostedFish
-    );
+    let any_station = (v5_mode && villain_model.is_no_code_atm)
+        || matches!(
+            villain_model.archetype,
+            Archetype::NoCodeStation | Archetype::SelfHostedFish
+        );
+    let cliff_tree = v5_mode && villain_model.has_sizing_cliff();
 
     // Build compact, expressive betting tree rooted at Hero's exact current decision!
     let mut tree = build_subgame_tree(
@@ -199,6 +340,8 @@ pub fn solve_hu_subgame_cfr(
         max_additional_bet,
         any_station,
         street == Street::River,
+        expanded_v4_tree,
+        cliff_tree,
     );
 
     let n_oop = oop_combos.len();
@@ -232,6 +375,7 @@ pub fn solve_hu_subgame_cfr(
                         actions,
                         v_combos,
                         villain_model,
+                        v5_mode,
                     );
                     tree.hud_policy.push(pol);
                 } else {
@@ -259,7 +403,7 @@ pub fn solve_hu_subgame_cfr(
         None
     };
 
-    let lock_alpha = rnr_lock_alpha(villain_model) as f32;
+    let lock_alpha = if v5_mode { rnr_lock_alpha_v5(villain_model) } else { rnr_lock_alpha(villain_model) } as f32;
     let sticky_bonus = 0.0f32;
 
     // Initial reach vectors (prior range weights)
@@ -585,6 +729,8 @@ fn build_subgame_tree(
     max_add: f64,
     any_station: bool,
     is_river: bool,
+    expanded_v4_tree: bool,
+    cliff_tree: bool,
 ) -> SubgameTree {
     let mut nodes: Vec<NodeKind> = Vec::with_capacity(32);
 
@@ -616,6 +762,8 @@ fn build_subgame_tree(
         init_raises,
         any_station,
         is_river,
+        expanded_v4_tree,
+        cliff_tree,
     );
 
     SubgameTree {
@@ -638,6 +786,8 @@ fn build_rec_root_first(
     raises_left: u8,
     any_station: bool,
     is_river: bool,
+    expanded_v4_tree: bool,
+    cliff_tree: bool,
 ) -> usize {
     let my_put = if actor == 0 { oop_put } else { ip_put };
     let opp_put = if actor == 0 { ip_put } else { oop_put };
@@ -680,13 +830,20 @@ fn build_rec_root_first(
                 raises_left,
                 any_station,
                 is_river,
+                expanded_v4_tree,
+                cliff_tree,
             )
         };
         children.push(ch_idx);
 
         if rem >= 1.0 && raises_left > 0 {
             let mut fracs: Vec<f64> = if is_river {
-                if any_station {
+                if cliff_tree {
+                    // Bifurcated sizing-cliff river tree: micro-induce (0.30x) vs cliff-blast (1.05x / 1.40x)!
+                    vec![0.52, 0.82, 0.94, 1.35]
+                } else if expanded_v4_tree && any_station {
+                    vec![0.45, 1.00, 2.00, 3.50]
+                } else if any_station {
                     vec![0.40, 0.85, 1.50, 2.25]
                 } else {
                     vec![0.35, 0.75, 1.35]
@@ -696,7 +853,12 @@ fn build_rec_root_first(
             } else {
                 vec![0.35, 0.75, 1.25]
             };
-            if rem <= cur_pot * 1.9 {
+            let ai_pot_cap = if expanded_v4_tree && is_river {
+                if any_station { 5.5 } else { 2.2 }
+            } else {
+                1.9
+            };
+            if rem <= cur_pot * ai_pot_cap {
                 fracs.push(rem / cur_pot.max(1.0));
             }
 
@@ -739,6 +901,8 @@ fn build_rec_root_first(
                     raises_left - 1,
                     any_station,
                     is_river,
+                    expanded_v4_tree,
+                    cliff_tree,
                 );
                 actions.push(ta);
                 children.push(child);
@@ -774,9 +938,21 @@ fn build_rec_root_first(
                 .round()
                 .min(rem) as i64;
             raise_adds.push(std_raise);
-            if rem <= pot_after_call * 2.5 || rem_after_call <= to_call * 3.0 {
+            if expanded_v4_tree && is_river && any_station {
+                let big_raise = (call_add + pot_after_call * 1.75).round().min(rem) as i64;
+                if (big_raise - std_raise) as f64 > (std_raise.max(1) as f64 * 0.25) {
+                    raise_adds.push(big_raise);
+                }
+            }
+            let (ai_pac_mult, ai_tc_mult) = if expanded_v4_tree && is_river {
+                if any_station { (4.5, 4.0) } else { (2.6, 3.0) }
+            } else {
+                (2.5, 3.0)
+            };
+            if rem <= pot_after_call * ai_pac_mult || rem_after_call <= to_call * ai_tc_mult {
                 let ai = rem.round() as i64;
-                if (ai - std_raise) as f64 > (std_raise.max(1) as f64 * 0.25) {
+                let last_r = *raise_adds.last().unwrap_or(&std_raise);
+                if (ai - last_r) as f64 > (last_r.max(1) as f64 * 0.25) {
                     raise_adds.push(ai);
                 }
             }
@@ -807,6 +983,8 @@ fn build_rec_root_first(
                     raises_left - 1,
                     any_station,
                     is_river,
+                    expanded_v4_tree,
+                    cliff_tree,
                 );
                 actions.push(ta);
                 children.push(child);
@@ -836,6 +1014,7 @@ fn build_hud_node_policy(
     actions: &[TreeAction],
     combos: &[SubCombo],
     model: &OpponentModel,
+    v5_mode: bool,
 ) -> Vec<f32> {
     let nc = combos.len();
     let na = actions.len();
@@ -843,7 +1022,11 @@ fn build_hud_node_policy(
 
     if facing_bet > 0.5 {
         let pf = (facing_bet / pot_before_bet.max(1.0)).clamp(0.15, 3.0);
-        let fold_p = model.fold_prob_to_bet(street, pf) as f32;
+        let fold_p = if v5_mode {
+            model.fold_prob_to_bet_v5(street, pf) as f32
+        } else {
+            model.fold_prob_to_bet(street, pf) as f32
+        };
         let raise_p = model.raise_prob_vs_bet(street, pf) as f32;
         let bluff_r = (model.bluff_freq as f32 * 0.35).clamp(0.02, 0.35);
 
@@ -1911,7 +2094,7 @@ mod tests {
         let pot = 400.0;
         let stack = 1000.0;
 
-        let mut tree = build_subgame_tree(0, pot, 0.0, stack, false, true);
+        let mut tree = build_subgame_tree(0, pot, 0.0, stack, false, true, false, false);
         let n_oop = oop_combos.len();
         let n_ip = ip_combos.len();
         for node in &tree.nodes {

@@ -168,6 +168,13 @@ pub struct OpponentModel {
     /// Softmax exploration temperature when playing against this villain (0.0 = pure exploit, 0.22 = balanced).
     pub quantal_temp: f64,
     pub wtsd: f64,
+    /// Empirical fold probability vs small bets (<=0.55x pot) and big bets (>=0.88x pot) for V5 sizing-cliff exploit!
+    pub fold_vs_small_bet: f64,
+    pub fold_vs_big_bet: f64,
+    pub small_bet_samples: f64,
+    pub big_bet_samples: f64,
+    /// True when opponent is a confirmed OpenPoker no_code ATM (or behaves identically: nitty preflop, never folds river).
+    pub is_no_code_atm: bool,
 }
 
 impl OpponentModel {
@@ -288,21 +295,23 @@ impl OpponentModel {
             p_wtsd,
             q_temp,
         ) = match archetype {
+            // Empirically calibrated from Season 17 live doppio.db (47 active no_code ATMs):
+            // Nit preflop (22-34% VPIP, 70-86% fold-to-steal) + Immortal call-station on river (0% FRV, 52% WTSD)!
             Archetype::NoCodeStation => (
-                0.56, 0.12, 0.30, 0.04, 0.28, 0.30, 0.42, 0.24, 0.22, 0.22, 0.28, 0.24, 0.12,
-                0.16, 0.46, 0.0,
+                0.32, 0.15, 0.05, 0.05, 0.52, 0.74, 0.46, 0.24, 0.16, 0.06, 0.34, 0.48, 0.18,
+                0.08, 0.52, 0.0,
             ),
             Archetype::NoCodeManiac => (
                 0.62, 0.42, 0.12, 0.24, 0.24, 0.28, 0.80, 0.30, 0.28, 0.26, 0.72, 0.68, 0.48,
                 0.28, 0.38, 0.0,
             ),
             Archetype::NoCodeRock => (
-                0.16, 0.12, 0.03, 0.04, 0.68, 0.72, 0.55, 0.58, 0.52, 0.48, 0.22, 0.38, 0.10,
+                0.16, 0.12, 0.03, 0.04, 0.68, 0.76, 0.55, 0.58, 0.52, 0.44, 0.22, 0.38, 0.10,
                 0.72, 0.22, 0.0,
             ),
             Archetype::NoCodeTag => (
-                0.28, 0.20, 0.06, 0.08, 0.52, 0.54, 0.62, 0.44, 0.40, 0.38, 0.42, 0.44, 0.22,
-                0.52, 0.30, 0.03,
+                0.27, 0.18, 0.04, 0.07, 0.56, 0.68, 0.58, 0.38, 0.28, 0.16, 0.42, 0.46, 0.20,
+                0.35, 0.40, 0.02,
             ),
             Archetype::SelfHostedFish => (
                 0.44, 0.22, 0.16, 0.09, 0.38, 0.40, 0.58, 0.32, 0.30, 0.28, 0.45, 0.40, 0.24,
@@ -407,7 +416,42 @@ impl OpponentModel {
         };
 
         bluff_freq = bluff_freq.clamp(0.05, 0.55);
-        sizing_elasticity = sizing_elasticity.clamp(0.10, 0.85);
+        sizing_elasticity = sizing_elasticity.clamp(0.08, 0.90);
+
+        // Empirical sizing-cliff posteriors (small <=0.55x pot vs big >=0.88x pot)
+        let (p_fsml, p_fbig, cliff_prior_n) = match archetype {
+            Archetype::SvanCloneShark | Archetype::ApexShark if is_redline_shark => (0.14, 0.78, 3.0),
+            Archetype::SvanCloneShark | Archetype::ApexShark => (0.28, 0.58, 4.0),
+            Archetype::NoCodeStation => (0.16, 0.12, 4.0),
+            Archetype::NoCodeManiac => (0.24, 0.28, 4.0),
+            Archetype::NoCodeRock => (0.48, 0.72, 4.0),
+            Archetype::NoCodeTag => (0.28, 0.32, 4.0),
+            Archetype::SelfHostedFish => (0.22, 0.28, 4.0),
+        };
+        let (fold_vs_small_bet, fold_vs_big_bet, small_bet_samples, big_bet_samples) =
+            if let Some(p) = profile {
+                (
+                    p.fold_vs_small_bet.posterior(p_fsml, cliff_prior_n),
+                    p.fold_vs_big_bet.posterior(p_fbig, cliff_prior_n),
+                    p.fold_vs_small_bet.opps,
+                    p.fold_vs_big_bet.opps,
+                )
+            } else {
+                (p_fsml, p_fbig, 0.0, 0.0)
+            };
+
+        let is_known_nc_fish = intel
+            .map(|b| b.macro_class == MacroClass::NoCodeFish)
+            .unwrap_or(false);
+        let is_no_code_atm = (is_known_nc_fish
+            && archetype != Archetype::NoCodeManiac
+            && vpip <= 0.42
+            && fold_to_river_bet <= 0.24)
+            || (hands >= 20
+                && !archetype.is_shark()
+                && vpip <= 0.40
+                && fold_to_steal >= 0.64
+                && fold_to_river_bet <= 0.16);
 
         Self {
             name,
@@ -429,7 +473,78 @@ impl OpponentModel {
             sizing_elasticity,
             quantal_temp: q_temp,
             wtsd,
+            fold_vs_small_bet,
+            fold_vs_big_bet,
+            small_bet_samples,
+            big_bet_samples,
+            is_no_code_atm,
         }
+    }
+
+    /// True when live HUD (or redline-shark prior with no contrary big-bet calls) confirms
+    /// a sharp sizing cliff: floats small bets (<=0.55x) and overfolds big bets (>=0.88x)!
+    pub fn has_sizing_cliff(&self) -> bool {
+        if self.is_no_code_atm || self.archetype == Archetype::NoCodeStation {
+            return false;
+        }
+        // Require genuine empirical HUD evidence of both small-bet floating and big-bet folding
+        // so balanced sharks & true maniacs stay on standard/equilibrium lines, while wide-VPIP
+        // Svan-clone cliff sharks (70-83% VPIP!) are cleanly detected even without intel priors!
+        if self.small_bet_samples < 3.0 || self.big_bet_samples < 2.0 {
+            return false;
+        }
+        let gap = self.fold_vs_big_bet - self.fold_vs_small_bet;
+        gap >= 0.28 && self.fold_vs_big_bet >= 0.34 && self.fold_vs_small_bet <= 0.22
+    }
+
+    /// V5 Jekyll & Hyde fold curve:
+    /// - For sizing-cliff sharks: piecewise sigmoid capturing the 0-15% small-bet float vs 80-95% big-bet fold cliff!
+    /// - For no_code ATMs: flat, near-zero river/turn fold probability so V5 NEVER bluffs into immortal stations!
+    /// - Otherwise: falls back to saturating log-elasticity.
+    pub fn fold_prob_to_bet_v5(&self, street: crate::protocol::Street, pot_fraction: f64) -> f64 {
+        if street == crate::protocol::Street::Preflop {
+            return self.fold_to_3bet.clamp(0.05, 0.78);
+        }
+        if self.has_sizing_cliff() {
+            // Edge-hugging piecewise cliff curve matching empirical OpenPoker shark thresholds:
+            // <=0.55x -> fold_vs_small_bet (0-19% fold: max value extraction at 0.52x!)
+            // 0.55..0.87x -> linear mid-zone
+            // >=0.88x -> fold_vs_big_bet (80-95% fold: min-risk bluff trigger at 0.92x!)
+            let low = self.fold_vs_small_bet.clamp(0.03, 0.38);
+            let high = self.fold_vs_big_bet.clamp(0.34, 0.86);
+            let raw = if pot_fraction <= 0.55 {
+                low
+            } else if pot_fraction >= 0.88 {
+                high
+            } else {
+                let t = (pot_fraction - 0.55) / (0.88 - 0.55);
+                low + (high - low) * (0.45 * t)
+            };
+            let st_adj = match street {
+                crate::protocol::Street::Flop => 1.02,
+                crate::protocol::Street::Turn => 1.00,
+                crate::protocol::Street::River => 0.95,
+                _ => 1.0,
+            };
+            return (raw * st_adj).clamp(0.03, 0.85);
+        }
+        if self.is_no_code_atm || self.archetype == Archetype::NoCodeStation {
+            let base = match street {
+                crate::protocol::Street::Flop => self.fold_to_cbet,
+                crate::protocol::Street::Turn => self.fold_to_turn_bet,
+                crate::protocol::Street::River => self.fold_to_river_bet,
+                _ => self.fold_to_3bet,
+            };
+            let eff_pf = pot_fraction.clamp(0.25, 1.35);
+            let delta = ((eff_pf / 0.65).ln() * 0.04).clamp(-0.04, 0.04);
+            let cap = match street {
+                crate::protocol::Street::River => 0.22,
+                crate::protocol::Street::Turn => 0.30,
+                _ => 0.42,
+            };
+            return (base + delta).clamp(0.01, cap);
+        }
+        self.fold_prob_to_bet(street, pot_fraction)
     }
 
     /// Predict probability this villain folds to a bet of `pot_fraction` (`bet / pot`) on `street`.

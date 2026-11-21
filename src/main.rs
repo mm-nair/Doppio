@@ -6,6 +6,8 @@ use doppio::eval::{evaluate_mask, init_tables};
 use doppio::intel::{EcosystemIntel, MacroClass};
 use doppio::sim::{run_simulation, SimTablePreset};
 use doppio::solver::StrategyVersion;
+use doppio::train::{run_v4_training, TrainStage, V4TrainOptions};
+use doppio::v4_params::load_global_v4_models_from;
 use rand::Rng;
 use rand_xoshiro::rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -13,7 +15,7 @@ use std::time::Instant;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "doppio", about = "Doppio — Ultra-fast Bayesian-Range & Meta-Intelligence OpenPoker Bot")]
+#[command(name = "doppio", about = "Doppio — Ultra-fast Bayesian-Range, Neural-DCFR & Meta-Intelligence OpenPoker Bot")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -38,23 +40,62 @@ enum Commands {
         /// Optional private competition UUID
         #[arg(long)]
         competition_id: Option<String>,
-        /// Strategy version: v3 (DCFR+RNR, default) or v2 (heuristic EV)
+        /// Strategy version: v4 (Trained Neural-DCFR + 6-max Blueprint), v3 (River DCFR+RNR), v2, v1
         #[arg(long, value_enum, default_value_t = StrategyArg::V3)]
         strategy: StrategyArg,
+        /// Optional directory containing trained V4 model artifacts (defaults to models/v4)
+        #[arg(long)]
+        model_dir: Option<String>,
     },
     /// Run high-speed 6-max self-play simulation against OpenPoker archetypes
     Sim {
         /// Number of hands to simulate
         #[arg(long, default_value_t = 3000)]
         hands: usize,
-        /// Table preset: mixed, fish, sharks, v3-vs-v2
+        /// Table preset: mixed, fish, sharks, v4-vs-v3, v4-vs-v2, v4-vs-v1, v3-vs-v2, v3-vs-v1, v2-vs-v1, v1v2v3
         #[arg(long, value_enum, default_value_t = TableArg::Mixed)]
         table: TableArg,
-        /// Strategy version for hero seat: v3 (DCFR+RNR) or v2 (heuristic EV)
+        /// Strategy version for hero seat
         #[arg(long, value_enum, default_value_t = StrategyArg::V3)]
         strategy: StrategyArg,
         /// Random seed
         #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Optional directory containing trained V4 model artifacts (defaults to models/v4)
+        #[arg(long)]
+        model_dir: Option<String>,
+    },
+    /// Train Doppio V4 models (6-max Preflop MCCFR Blueprint + DeepStack River/Turn ValueNets + CEM Meta-Policy)
+    Train {
+        /// Training stage to run: all, preflop, river-net, turn-net, meta
+        #[arg(long, value_enum, default_value_t = TrainStageArg::All)]
+        stage: TrainStageArg,
+        /// Output directory for trained V4 artifacts
+        #[arg(long, default_value = "models/v4")]
+        out: String,
+        /// Parallel worker threads (default 16, leaving headroom for live doppio.service)
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        /// Total 6-max Preflop MCCFR iterations (Stage 1)
+        #[arg(long, default_value_t = 24_000_000)]
+        preflop_iters: usize,
+        /// Turn states for exact River DCFR dataset generation (Stage 2)
+        #[arg(long, default_value_t = 3_200)]
+        river_states: usize,
+        /// Flop states for bootstrapped Turn DCFR dataset generation (Stage 3)
+        #[arg(long, default_value_t = 1_800)]
+        turn_states: usize,
+        /// Evolutionary CEM generations for multi-environment meta-optimization (Stage 4)
+        #[arg(long, default_value_t = 8)]
+        meta_gens: usize,
+        /// Population size per CEM generation (Stage 4)
+        #[arg(long, default_value_t = 16)]
+        meta_pop: usize,
+        /// Hands per environment per candidate evaluation (Stage 4)
+        #[arg(long, default_value_t = 1_500)]
+        meta_hands: usize,
+        /// Random seed
+        #[arg(long, default_value_t = 202604)]
         seed: u64,
     },
     /// Fetch live OpenPoker leaderboard intelligence & fish/shark breakdown
@@ -65,6 +106,7 @@ enum Commands {
     },
     /// Benchmark 7-card evaluator throughput (M hands/sec)
     Bench {
+        /// Number of random 7-card hands to evaluate
         #[arg(long, default_value_t = 5_000_000)]
         iters: usize,
     },
@@ -79,6 +121,13 @@ enum TableArg {
     V3VsV1,
     V2VsV1,
     V1V2V3,
+    V4VsV3,
+    V4VsV2,
+    V4VsV1,
+    V5VsV4,
+    RealOpenpoker,
+    RealAtm,
+    RealSharks,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -86,6 +135,17 @@ enum StrategyArg {
     V1,
     V2,
     V3,
+    V4,
+    V5,
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum TrainStageArg {
+    All,
+    Preflop,
+    RiverNet,
+    TurnNet,
+    Meta,
 }
 
 impl From<StrategyArg> for StrategyVersion {
@@ -94,6 +154,20 @@ impl From<StrategyArg> for StrategyVersion {
             StrategyArg::V1 => StrategyVersion::V1Original,
             StrategyArg::V2 => StrategyVersion::V2Heuristic,
             StrategyArg::V3 => StrategyVersion::V3Dcfr,
+            StrategyArg::V4 => StrategyVersion::V4Trained,
+            StrategyArg::V5 => StrategyVersion::V5JekyllHyde,
+        }
+    }
+}
+
+impl From<TrainStageArg> for TrainStage {
+    fn from(s: TrainStageArg) -> Self {
+        match s {
+            TrainStageArg::All => TrainStage::All,
+            TrainStageArg::Preflop => TrainStage::Preflop,
+            TrainStageArg::RiverNet => TrainStage::RiverNet,
+            TrainStageArg::TurnNet => TrainStage::TurnNet,
+            TrainStageArg::Meta => TrainStage::Meta,
         }
     }
 }
@@ -115,7 +189,11 @@ async fn main() -> Result<()> {
             max_hands,
             competition_id,
             strategy,
+            model_dir,
         } => {
+            if let Some(dir) = model_dir {
+                let _ = load_global_v4_models_from(dir);
+            }
             let api_key = std::env::var("OPENPOKER_API_KEY")
                 .or_else(|_| std::env::var("OPEN_POKER_API_KEY"))
                 .map_err(|_| anyhow!("Missing OPENPOKER_API_KEY (or OPEN_POKER_API_KEY) in environment/.env"))?;
@@ -131,7 +209,16 @@ async fn main() -> Result<()> {
             run_live_bot(cfg).await?;
         }
 
-        Commands::Sim { hands, table, strategy, seed } => {
+        Commands::Sim {
+            hands,
+            table,
+            strategy,
+            seed,
+            model_dir,
+        } => {
+            if let Some(dir) = model_dir {
+                let _ = load_global_v4_models_from(dir);
+            }
             let preset = match table {
                 TableArg::Mixed => SimTablePreset::MixedOpenPoker,
                 TableArg::Fish => SimTablePreset::FishFeast,
@@ -140,6 +227,13 @@ async fn main() -> Result<()> {
                 TableArg::V3VsV1 => SimTablePreset::V3VsV1,
                 TableArg::V2VsV1 => SimTablePreset::V2VsV1,
                 TableArg::V1V2V3 => SimTablePreset::V1V2V3,
+                TableArg::V4VsV3 => SimTablePreset::V4VsV3,
+                TableArg::V4VsV2 => SimTablePreset::V4VsV2,
+                TableArg::V4VsV1 => SimTablePreset::V4VsV1,
+                TableArg::V5VsV4 => SimTablePreset::V5VsV4,
+                TableArg::RealOpenpoker => SimTablePreset::RealOpenPoker,
+                TableArg::RealAtm => SimTablePreset::RealAtmFeast,
+                TableArg::RealSharks => SimTablePreset::RealCliffSharks,
             };
             let strat: StrategyVersion = strategy.into();
             let rep = run_simulation(hands, preset, strat, seed);
@@ -164,6 +258,54 @@ async fn main() -> Result<()> {
             for (name, net, bb100) in &rep.per_player_net {
                 println!("  {:<14} {:>+10} chips  ({:>+7.1} BB/100)", name, net, bb100);
             }
+            // Print team summary for 3v3 head-to-head presets
+            if matches!(
+                preset,
+                SimTablePreset::V5VsV4
+                    | SimTablePreset::V4VsV3
+                    | SimTablePreset::V4VsV2
+                    | SimTablePreset::V4VsV1
+                    | SimTablePreset::V3VsV2
+                    | SimTablePreset::V3VsV1
+                    | SimTablePreset::V2VsV1
+            ) {
+                let team_a_chips: i64 =
+                    rep.per_player_net[0].1 + rep.per_player_net[2].1 + rep.per_player_net[4].1;
+                let team_a_bb =
+                    (rep.per_player_net[0].2 + rep.per_player_net[2].2 + rep.per_player_net[4].2)
+                        / 3.0;
+                println!(
+                    "\nTeam A (seats 0,2,4) Combined: {:+} chips ({:+.1} BB/100 avg per seat)",
+                    team_a_chips, team_a_bb
+                );
+            }
+        }
+
+        Commands::Train {
+            stage,
+            out,
+            threads,
+            preflop_iters,
+            river_states,
+            turn_states,
+            meta_gens,
+            meta_pop,
+            meta_hands,
+            seed,
+        } => {
+            let opts = V4TrainOptions {
+                stage: stage.into(),
+                out_dir: out,
+                threads,
+                preflop_iters,
+                river_turn_states: river_states,
+                turn_flop_states: turn_states,
+                meta_gens,
+                meta_pop,
+                meta_hands,
+                seed,
+            };
+            run_v4_training(&opts)?;
         }
 
         Commands::Scout { top } => {
