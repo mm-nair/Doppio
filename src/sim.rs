@@ -44,6 +44,8 @@ pub enum SimTablePreset {
     RealAtmFeast,
     /// Live-calibrated Top-30 shark tank: 3x RealSvanCliffShark + 2x RealSynapseShark
     RealCliffSharks,
+    DeepOpenPoker,
+    V6VsV5,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -53,6 +55,7 @@ enum SimBotKind {
     DoppioV3,
     DoppioV4,
     DoppioV5,
+    DoppioV6,
     CallingStation,
     GamblerManiac,
     TheRock,
@@ -83,6 +86,7 @@ struct SimPlayer {
 }
 
 pub struct SimReport {
+    pub hero_deltas: Vec<f64>,
     pub hands: usize,
     pub total_net_chips: i64,
     pub bb_per_100: f64,
@@ -106,7 +110,7 @@ pub fn run_simulation_with_v4_models(
 ) -> SimReport {
     crate::eval::init_tables();
     let start_all = Instant::now();
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let mut rng;
 
     let hero_kind = match strategy {
         StrategyVersion::V1Original => SimBotKind::DoppioV1,
@@ -114,6 +118,7 @@ pub fn run_simulation_with_v4_models(
         StrategyVersion::V3Dcfr => SimBotKind::DoppioV3,
         StrategyVersion::V4Trained => SimBotKind::DoppioV4,
         StrategyVersion::V5JekyllHyde => SimBotKind::DoppioV5,
+        StrategyVersion::V6EligiblePot => SimBotKind::DoppioV6,
     };
     let hero_name = format!("Doppio_{}", strategy.label());
 
@@ -198,6 +203,14 @@ pub fn run_simulation_with_v4_models(
             ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
             ("Doppio_v1_C".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
         ],
+        SimTablePreset::V6VsV5 => [
+            ("Doppio_v6_A".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v5_A".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v6_B".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v5_B".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v6_C".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v5_C".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
+        ],
         SimTablePreset::V5VsV4 => [
             ("Doppio_v5_A".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
             ("Doppio_v4_A".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
@@ -206,7 +219,7 @@ pub fn run_simulation_with_v4_models(
             ("Doppio_v5_C".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
             ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
         ],
-        SimTablePreset::RealOpenPoker => [
+        SimTablePreset::RealOpenPoker | SimTablePreset::DeepOpenPoker => [
             (hero_name, hero_kind, MacroClass::ApexShark, 300.0, 0.34),
             ("RealATM_1".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -390.0, 0.16),
             ("RealSvan_1".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 320.0, 0.38),
@@ -276,7 +289,10 @@ pub fn run_simulation_with_v4_models(
     let mut deck: Vec<Card> = (0..52u8).map(Card::from_index).collect();
 
     for hand_idx in 0..hands {
-        deck.shuffle(&mut rng);
+        let mut deal_rng = Xoshiro256PlusPlus::seed_from_u64(seed.wrapping_add((hand_idx as u64).wrapping_mul(0x9E3779B97F4A7C15)));
+        rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ (hand_idx as u64).wrapping_mul(0xD1B54A32D192ED03));
+        deck.sort_unstable_by_key(|card| card.0);
+        deck.shuffle(&mut deal_rng);
         let dealer_seat = hand_idx % 6;
 
         let mut players: Vec<SimPlayer> = (0..6)
@@ -286,6 +302,7 @@ pub fn run_simulation_with_v4_models(
                     SimBotKind::DoppioV2
                         | SimBotKind::DoppioV3
                         | SimBotKind::DoppioV4
+                        | SimBotKind::DoppioV6
                         | SimBotKind::DoppioV5
                         | SimBotKind::SharpReg
                         | SimBotKind::RealSvanCliffShark
@@ -294,6 +311,11 @@ pub fn run_simulation_with_v4_models(
                     5_000
                 } else {
                     2_000
+                };
+                let buyin = if preset == SimTablePreset::DeepOpenPoker && seat != 0 && lineup[seat].2 != MacroClass::NoCodeFish {
+                    50_000
+                } else {
+                    buyin
                 };
                 SimPlayer {
                     seat,
@@ -424,13 +446,15 @@ pub fn run_simulation_with_v4_models(
                     | SimBotKind::DoppioV2
                     | SimBotKind::DoppioV3
                     | SimBotKind::DoppioV4
-                    | SimBotKind::DoppioV5 => {
+                    | SimBotKind::DoppioV6
+                        | SimBotKind::DoppioV5 => {
                         let act_strat = match players[actor].kind {
                             SimBotKind::DoppioV1 => StrategyVersion::V1Original,
                             SimBotKind::DoppioV2 => StrategyVersion::V2Heuristic,
                             SimBotKind::DoppioV3 => StrategyVersion::V3Dcfr,
                             SimBotKind::DoppioV4 => StrategyVersion::V4Trained,
                             SimBotKind::DoppioV5 => StrategyVersion::V5JekyllHyde,
+                            SimBotKind::DoppioV6 => StrategyVersion::V6EligiblePot,
                             _ => unreachable!(),
                         };
                         let t0 = Instant::now();
@@ -465,6 +489,7 @@ pub fn run_simulation_with_v4_models(
                             hero_stack: p_stack,
                             hero_bet_street: p_bet,
                             pot,
+                            folded_bets: players.iter().filter(|player| player.folded).map(|player| player.bet_street).collect(),
                             big_blind: bb,
                             legal: legal.clone(),
                             villains: v_list,
@@ -553,6 +578,11 @@ pub fn run_simulation_with_v4_models(
                         ChosenAction::Fold => None,
                     };
                     if let Some(oa) = obs {
+                        let oa = if matches!(action, ChosenAction::Raise(target) if target >= p_bet + p_stack) {
+                            ObservedAction::AllIn
+                        } else {
+                            oa
+                        };
                         if street == Street::Preflop {
                             let sz_bb = match action {
                                 ChosenAction::Raise(t) => t as f64 / bb as f64,
@@ -791,6 +821,7 @@ pub fn run_simulation_with_v4_models(
         .collect();
 
     SimReport {
+        hero_deltas,
         hands,
         total_net_chips: net_chips[0],
         bb_per_100: mean_bb * 100.0,
@@ -853,6 +884,18 @@ fn update_sim_hud(
     p_bet: i64,
     bb: i64,
 ) {
+    if street != Street::Preflop && bet_on_street && cur_bet_sz > p_bet
+        && matches!(action, ChosenAction::Raise(_) | ChosenAction::AllIn)
+    {
+        let faced_fraction = cur_bet_sz as f64 / cur_pot_before.max(bb) as f64;
+        prof.record_sizing_response(faced_fraction, false);
+        match street {
+            Street::Flop => prof.fold_to_cbet.record(false),
+            Street::Turn => prof.fold_to_turn_bet.record(false),
+            Street::River => prof.fold_to_river_bet.record(false),
+            _ => {}
+        }
+    }
     match street {
         Street::Preflop => match action {
             ChosenAction::Fold => {
@@ -1219,7 +1262,8 @@ fn sim_villain_decide(
             | SimBotKind::DoppioV2
             | SimBotKind::DoppioV3
             | SimBotKind::DoppioV4
-            | SimBotKind::DoppioV5 => unreachable!(),
+            | SimBotKind::DoppioV6
+                        | SimBotKind::DoppioV5 => unreachable!(),
         }
     }
 
@@ -1503,6 +1547,7 @@ fn sim_villain_decide(
         | SimBotKind::DoppioV2
         | SimBotKind::DoppioV3
         | SimBotKind::DoppioV4
-        | SimBotKind::DoppioV5 => unreachable!(),
+        | SimBotKind::DoppioV6
+                        | SimBotKind::DoppioV5 => unreachable!(),
     }
 }

@@ -18,3 +18,4 @@ pub mod solver_v4;
 pub mod solver_v5;
 pub mod train;
 pub mod v4_params;
+pub mod solver_v6;

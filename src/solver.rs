@@ -21,6 +21,7 @@ pub enum StrategyVersion {
     V4Trained,
     /// v5.0: Jekyll & Hyde Dual-Regime Exploiter (ATM Min-Steal/0%-Bluff + Shark Sizing-Cliff Inversion + 5 Bug Fixes)!
     V5JekyllHyde,
+    V6EligiblePot,
 }
 
 impl StrategyVersion {
@@ -31,6 +32,7 @@ impl StrategyVersion {
             StrategyVersion::V3Dcfr => "v3.0",
             StrategyVersion::V4Trained => "v4.0",
             StrategyVersion::V5JekyllHyde => "v5.0",
+            StrategyVersion::V6EligiblePot => "v6.0",
         }
     }
 }
@@ -46,6 +48,7 @@ pub struct DecisionContext<'a> {
     pub hero_stack: i64,
     pub hero_bet_street: i64,
     pub pot: i64,
+    pub folded_bets: Vec<i64>,
     pub big_blind: i64,
     pub legal: LegalActions,
     /// Active villains still in the hand (not folded), ordered with primary aggressor first.
@@ -80,6 +83,9 @@ pub struct DecisionOutput {
 }
 
 pub fn decide(ctx: &DecisionContext<'_>) -> DecisionOutput {
+    if ctx.strategy == StrategyVersion::V6EligiblePot {
+        return crate::solver_v6::decide_v6(ctx);
+    }
     if ctx.strategy == StrategyVersion::V1Original {
         return crate::solver_v1::decide_v1(ctx);
     }

@@ -781,8 +781,12 @@ fn decide_postflop_v5_ev(ctx: &DecisionContext<'_>, regime: PostflopRegime) -> D
     // Genuine strong value classification (fixes Bug #2: prevents A2o weak top pair from jamming 9.2x pot!)
     let board_scary_for_one_pair = tex.is_four_flush || tex.four_straight;
     let is_two_pair_plus = feats.category >= Some(HandCategory::TwoPair);
-    let is_strong_value = is_two_pair_plus
-        || (!board_scary_for_one_pair && (feats.is_overpair || feats.is_top_pair_good_kicker));
+    let is_strong_value = if ctx.strategy == crate::solver::StrategyVersion::V6EligiblePot {
+        crate::solver_v6::is_strong_value(&feats, &tex)
+    } else {
+        is_two_pair_plus
+            || (!board_scary_for_one_pair && (feats.is_overpair || feats.is_top_pair_good_kicker))
+    };
     let is_weak_one_pair = feats.category == Some(HandCategory::OnePair) && !is_strong_value;
 
     let has_real_draw = ctx.street != Street::River

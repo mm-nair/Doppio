@@ -1383,6 +1383,16 @@ fn process_player_action(
                         }
                     }
                     "raise" | "bet" | "all_in" => {
+                        if state.bet_on_street && to_call_before > 0 {
+                            let faced_frac = state.current_street_bet_size as f64
+                                / state.current_street_pot_before_bet.max(state.bb) as f64;
+                            prof.record_sizing_response(faced_frac, false);
+                            match street {
+                                Street::Turn => prof.fold_to_turn_bet.record(false),
+                                Street::River => prof.fold_to_river_bet.record(false),
+                                _ => {}
+                            }
+                        }
                         prof.postflop_agg.record(true);
                         if !state.bet_on_street {
                             prof.record_postflop_bet_ratio(bet_ratio);
@@ -1489,7 +1499,7 @@ fn process_player_action(
                     entry.three_bet = true;
                 }
                 if let Some(ref model) = model_opt {
-                    let obs = if action_str == "all_in" {
+                    let obs = if action_str == "all_in" || stack_after == Some(0) {
                         ObservedAction::AllIn
                     } else {
                         ObservedAction::Raise
@@ -1509,7 +1519,7 @@ fn process_player_action(
                 entry.bet_or_raised_postflop = true;
                 let pf = (delta as f64) / pot_before_f;
                 if let Some(ref model) = model_opt {
-                    let obs = if action_str == "all_in" {
+                    let obs = if action_str == "all_in" || stack_after == Some(0) {
                         ObservedAction::AllIn
                     } else if had_bet {
                         ObservedAction::Raise
@@ -1672,6 +1682,7 @@ fn decide_and_build_action(
         hero_stack: state.hero_stack,
         hero_bet_street,
         pot: state.pot,
+        folded_bets: state.seats.values().filter(|seat| seat.folded).map(|seat| seat.bet_street).collect(),
         big_blind: state.bb,
         legal,
         villains,
@@ -1694,6 +1705,11 @@ fn decide_and_build_action(
         st = ?state.street,
         cards = format!("{}{}", hero_cards[0], hero_cards[1]),
         pot = state.pot,
+        board = ?state.board.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        hero_stack = state.hero_stack,
+        hero_bet_street,
+        to_call = ctx.legal.to_call(),
+        opponents = ?ctx.villains.iter().map(|villain| (&villain.model.name, villain.stack, villain.bet_street)).collect::<Vec<_>>(),
         eq = format!("{:.1}%", decision.equity * 100.0),
         action = ?decision.action,
         ev = format!("{:+.0}", decision.ev_chips),
@@ -1935,6 +1951,32 @@ fn hash_seed(hand_id: &str, a: u64, b: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raising_a_big_bet_counts_as_not_folding() {
+        let mut state = LiveTableState::new(false);
+        state.street = Street::Turn;
+        state.bet_on_street = true;
+        state.current_street_bet_size = 100;
+        state.current_street_pot_before_bet = 100;
+        state.pot = 200;
+        let mut book = OpponentBook::default();
+        let intel = Arc::new(RwLock::new(EcosystemIntel::default()));
+        process_player_action(
+            &serde_json::json!({
+                "seat": 1, "name": "raiser", "action": "raise",
+                "amount": 300, "to_call_before": 100, "pot_before": 200,
+                "pot": 500, "stack": 1700, "street": "turn"
+            }),
+            &mut state,
+            &mut book,
+            &intel,
+        );
+        let profile = book.get_or_create("raiser");
+        assert_eq!(profile.fold_vs_big_bet.hits, 0.0);
+        assert_eq!(profile.fold_vs_big_bet.opps, 1.0);
+        assert_eq!(profile.fold_to_turn_bet.opps, 1.0);
+    }
 
     fn test_cfg() -> BotConfig {
         BotConfig {

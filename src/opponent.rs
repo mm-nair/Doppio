@@ -110,6 +110,14 @@ pub struct OpponentProfile {
 }
 
 impl OpponentProfile {
+    pub fn record_sizing_response(&mut self, faced_fraction: f64, folded: bool) {
+        if faced_fraction <= 0.55 {
+            self.fold_vs_small_bet.record(folded);
+        } else if faced_fraction >= 0.88 {
+            self.fold_vs_big_bet.record(folded);
+        }
+    }
+
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),

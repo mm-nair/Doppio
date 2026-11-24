@@ -4,6 +4,8 @@ High-frequency, game-theoretic + exploitative **OpenPoker.ai** No-Limit Hold'em 
 
 Built specifically for OpenPoker's **zero-rake, unlimited-rebuy, public-leaderboard** ecosystem—combining **Real-Time Discounted CFR (DCFR) + Restricted Nash Response (RNR) HUD Node-Locking** on the River with a fast multi-street exploitative EV engine and live ecosystem intelligence.
 
+V6 (`--strategy v6`) adds eligible-pot accounting, direct heads-up all-in evaluation, board-only value protection, and corrected opponent response telemetry. See [the audit and validation report](docs/v6.md). The CLI default remains v3; the service uses its explicit runtime strategy override.
+
 ## Strategy Versions (`--strategy`)
 
 Every live hand recorded in SQLite (`data/doppio.db`) is tagged with its `strategy_version` so versions can be compared cleanly side-by-side:

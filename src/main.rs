@@ -128,6 +128,8 @@ enum TableArg {
     RealOpenpoker,
     RealAtm,
     RealSharks,
+    DeepOpenpoker,
+    V6VsV5,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -137,6 +139,7 @@ enum StrategyArg {
     V3,
     V4,
     V5,
+    V6,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -156,6 +159,7 @@ impl From<StrategyArg> for StrategyVersion {
             StrategyArg::V3 => StrategyVersion::V3Dcfr,
             StrategyArg::V4 => StrategyVersion::V4Trained,
             StrategyArg::V5 => StrategyVersion::V5JekyllHyde,
+            StrategyArg::V6 => StrategyVersion::V6EligiblePot,
         }
     }
 }
@@ -234,9 +238,20 @@ async fn main() -> Result<()> {
                 TableArg::RealOpenpoker => SimTablePreset::RealOpenPoker,
                 TableArg::RealAtm => SimTablePreset::RealAtmFeast,
                 TableArg::RealSharks => SimTablePreset::RealCliffSharks,
+                TableArg::DeepOpenpoker => SimTablePreset::DeepOpenPoker,
+                TableArg::V6VsV5 => SimTablePreset::V6VsV5,
             };
             let strat: StrategyVersion = strategy.into();
             let rep = run_simulation(hands, preset, strat, seed);
+            if let Ok(path) = std::env::var("DOPPIO_SIM_REPORT") {
+                let report = serde_json::json!({
+                    "strategy": strat.label(), "table": format!("{:?}", preset),
+                    "seed": seed, "hands": rep.hands, "bb_per_100": rep.bb_per_100,
+                    "stderr_bb100": rep.stderr_bb100, "hero_deltas_bb": rep.hero_deltas,
+                    "avg_decision_ms": rep.avg_decision_ms, "per_player_net": rep.per_player_net,
+                });
+                std::fs::write(path, serde_json::to_vec(&report)?)?;
+            }
             println!("\n=== DOPPIO {} 6-MAX ARENA REPORT ({:?}) ===", strat.label(), preset);
             println!(
                 "Hands: {} | Elapsed: {:.2}s ({:.0} hands/sec) | Avg Decision: {:.3} ms",
@@ -261,7 +276,8 @@ async fn main() -> Result<()> {
             // Print team summary for 3v3 head-to-head presets
             if matches!(
                 preset,
-                SimTablePreset::V5VsV4
+                SimTablePreset::V6VsV5
+                    | SimTablePreset::V5VsV4
                     | SimTablePreset::V4VsV3
                     | SimTablePreset::V4VsV2
                     | SimTablePreset::V4VsV1
