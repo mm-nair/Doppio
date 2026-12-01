@@ -1,0 +1,119 @@
+{
+  "real-openpoker": {
+    "hands_per_strategy": 30000,
+    "v6_bb100": 403.67,
+    "v7_bb100": 461.54,
+    "paired_difference_bb100": 57.87,
+    "paired_normal_95_ci": [
+      15.96,
+      99.78
+    ],
+    "seed_differences_bb100": [
+      89.77,
+      -27.82,
+      129.11,
+      30.98,
+      67.32
+    ],
+    "max_average_decision_ms": 0.221
+  },
+  "real-atm": {
+    "hands_per_strategy": 30000,
+    "v6_bb100": 412.24,
+    "v7_bb100": 382.84,
+    "paired_difference_bb100": -29.4,
+    "paired_normal_95_ci": [
+      -61.52,
+      2.72
+    ],
+    "seed_differences_bb100": [
+      -6.77,
+      -8.58,
+      -9.41,
+      -121.27,
+      -0.99
+    ],
+    "max_average_decision_ms": 0.255
+  },
+  "real-sharks": {
+    "hands_per_strategy": 30000,
+    "v6_bb100": 294.53,
+    "v7_bb100": 384.61,
+    "paired_difference_bb100": 90.07,
+    "paired_normal_95_ci": [
+      41.96,
+      138.19
+    ],
+    "seed_differences_bb100": [
+      48.36,
+      15.26,
+      79.18,
+      230.66,
+      76.91
+    ],
+    "max_average_decision_ms": 0.242
+  },
+  "deep-openpoker": {
+    "hands_per_strategy": 30000,
+    "v6_bb100": 405.28,
+    "v7_bb100": 460.56,
+    "paired_difference_bb100": 55.28,
+    "paired_normal_95_ci": [
+      13.96,
+      96.59
+    ],
+    "seed_differences_bb100": [
+      64.21,
+      8.94,
+      147.94,
+      2.5,
+      52.78
+    ],
+    "max_average_decision_ms": 0.216
+  },
+  "mixed": {
+    "hands_per_strategy": 30000,
+    "v6_bb100": 594.88,
+    "v7_bb100": 572.91,
+    "paired_difference_bb100": -21.97,
+    "paired_normal_95_ci": [
+      -43.37,
+      -0.57
+    ],
+    "seed_differences_bb100": [
+      -46.44,
+      -1.76,
+      -45.15,
+      -1.73,
+      -14.78
+    ],
+    "max_average_decision_ms": 0.227
+  },
+  "fish": {
+    "hands_per_strategy": 30000,
+    "v6_bb100": 632.9,
+    "v7_bb100": 618.24,
+    "paired_difference_bb100": -14.66,
+    "paired_normal_95_ci": [
+      -37.13,
+      7.8
+    ],
+    "seed_differences_bb100": [
+      -16.67,
+      -30.26,
+      14.23,
+      -7.3,
+      -33.31
+    ],
+    "max_average_decision_ms": 0.212
+  },
+  "v7-vs-v6": {
+    "hands_per_seed": 10000,
+    "team_v7_avg_bb100_per_seat": 7.29,
+    "per_seed_team_v7_bb100": [
+      2.65,
+      -0.5,
+      19.73
+    ]
+  }
+}

@@ -118,6 +118,7 @@ mod tests {
             }],
             preflop_raises: 2,
             preflop_limpers: 0,
+            street_raises: 1,
             hero_was_aggressor_prev_street: true,
             players_behind_to_act: 0,
             hero_range: None,

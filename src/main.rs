@@ -130,6 +130,9 @@ enum TableArg {
     RealSharks,
     DeepOpenpoker,
     V6VsV5,
+    V7VsV6,
+    V8VsV7,
+    Season18Meta,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -140,6 +143,8 @@ enum StrategyArg {
     V4,
     V5,
     V6,
+    V7,
+    V8,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -160,6 +165,8 @@ impl From<StrategyArg> for StrategyVersion {
             StrategyArg::V4 => StrategyVersion::V4Trained,
             StrategyArg::V5 => StrategyVersion::V5JekyllHyde,
             StrategyArg::V6 => StrategyVersion::V6EligiblePot,
+            StrategyArg::V7 => StrategyVersion::V7Apex,
+            StrategyArg::V8 => StrategyVersion::V8Omniscient,
         }
     }
 }
@@ -240,6 +247,9 @@ async fn main() -> Result<()> {
                 TableArg::RealSharks => SimTablePreset::RealCliffSharks,
                 TableArg::DeepOpenpoker => SimTablePreset::DeepOpenPoker,
                 TableArg::V6VsV5 => SimTablePreset::V6VsV5,
+                TableArg::V7VsV6 => SimTablePreset::V7VsV6,
+                TableArg::V8VsV7 => SimTablePreset::V8VsV7,
+                TableArg::Season18Meta => SimTablePreset::Season18Meta,
             };
             let strat: StrategyVersion = strategy.into();
             let rep = run_simulation(hands, preset, strat, seed);
@@ -276,7 +286,9 @@ async fn main() -> Result<()> {
             // Print team summary for 3v3 head-to-head presets
             if matches!(
                 preset,
-                SimTablePreset::V6VsV5
+                SimTablePreset::V8VsV7
+                    | SimTablePreset::V7VsV6
+                    | SimTablePreset::V6VsV5
                     | SimTablePreset::V5VsV4
                     | SimTablePreset::V4VsV3
                     | SimTablePreset::V4VsV2

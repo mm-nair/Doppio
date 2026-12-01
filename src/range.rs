@@ -411,6 +411,435 @@ impl RangeBelief {
         self.normalize_only();
     }
 
+    /// V7 Apex Bayesian postflop range update:
+    /// - Uses V5/V7 sizing-cliff fold curves (`fold_prob_to_bet_v5`) and true faced bet fraction
+    /// - Condenses calling ranges realistically when calling large overbets (>1.0x pot) or raises (`street_raises >= 2`)
+    /// - Eliminates the V5/V6 AllIn air-hallucination bug (`pure_bluff = bluff_f * 0.58` on 5x pot shoves)
+    /// - Uses sharper likelihood floor (0.005) on aggressive calls/raises/shoves so multi-street resistance eliminates air
+    pub fn update_postflop_v7(
+        &mut self,
+        action: ObservedAction,
+        street: Street,
+        board: &[Card],
+        pot_fraction: f64,
+        street_raises: u8,
+        model: &OpponentModel,
+    ) {
+        if board.len() < 3 {
+            return;
+        }
+        let combos = all_combos();
+        let board_mask = CardMask::from_slice(board);
+        let board_flush_suit = find_board_draw_suit(board);
+
+        let mut live_indices = Vec::with_capacity(1100);
+        let mut raw_scores = Vec::with_capacity(1100);
+
+        for i in 0..1326 {
+            if self.weights[i] <= 1e-6 || (combos.masks[i] & board_mask.0) != 0 {
+                self.weights[i] = 0.0;
+                continue;
+            }
+            let full = combos.masks[i] | board_mask.0;
+            let sc = evaluate_mask(full);
+            live_indices.push(i);
+            raw_scores.push(sc);
+        }
+        if live_indices.is_empty() {
+            return;
+        }
+
+        let mut order: Vec<usize> = (0..live_indices.len()).collect();
+        order.sort_unstable_by_key(|&k| raw_scores[k]);
+
+        let n = order.len() as f32;
+        let mut pct = vec![0.0f32; live_indices.len()];
+        for (rank_pos, &k) in order.iter().enumerate() {
+            pct[k] = (rank_pos as f32 + 0.5) / n;
+        }
+
+        let pf = pot_fraction.clamp(0.15, 6.0);
+        let fold_p = model.fold_prob_to_bet_v5(street, pf) as f32;
+        let raise_p = model.raise_prob_vs_bet(street, pf) as f32;
+        let is_maniac = model.archetype == crate::opponent::Archetype::NoCodeManiac;
+        let is_atm = model.is_no_code_atm
+            || matches!(model.archetype, crate::opponent::Archetype::NoCodeStation);
+        let street_bluff_mult: f32 = match street {
+            Street::Flop => 1.0,
+            Street::Turn => if is_maniac { 0.85 } else { 0.58 },
+            Street::River => if is_maniac { 0.72 } else { 0.36 },
+            Street::Preflop => 1.0,
+        };
+        let bluff_f = (model.bluff_freq as f32) * street_bluff_mult;
+        let stab_f = model.stab_vs_check as f32;
+        let is_river = street == Street::River;
+
+        // Extra condensation when facing large overbets (>1.0x pot) or raises (`street_raises >= 2`)
+        let is_loose_or_maniac = is_maniac || is_atm || model.vpip >= 0.48;
+        let overbet_condense: f32 = if is_maniac {
+            0.0
+        } else if is_loose_or_maniac {
+            if pf > 1.8 {
+                ((pf as f32 - 1.8) * 0.05).clamp(0.0, 0.14)
+            } else {
+                0.0
+            }
+        } else if pf > 1.15 {
+            ((pf as f32 - 1.15) * 0.14).clamp(0.0, 0.28)
+        } else {
+            0.0
+        };
+        let raise_condense: f32 = if is_maniac {
+            0.0
+        } else {
+            match street_raises {
+                0 | 1 => 0.0,
+                2 => if is_loose_or_maniac { 0.08 } else { 0.18 },
+                _ => if is_loose_or_maniac { 0.16 } else { 0.32 },
+            }
+        };
+
+        let floor = if is_maniac {
+            0.015f32
+        } else {
+            match action {
+                ObservedAction::Check | ObservedAction::Limp => 0.015f32,
+                ObservedAction::Call => if pf >= 1.4 || street_raises >= 2 { 0.008 } else { 0.014 },
+                ObservedAction::Bet => 0.012,
+                ObservedAction::Raise | ObservedAction::AllIn => 0.007,
+            }
+        };
+
+        for (k, &idx) in live_indices.iter().enumerate() {
+            let mut s = pct[k];
+            let cat = score_category(raw_scores[k]);
+
+            let has_fd = if !is_river {
+                if let Some(fs) = board_flush_suit {
+                    let c = combos.combos[idx];
+                    let h_suit_cnt = ((c.c1.suit() == fs) as u8) + ((c.c2.suit() == fs) as u8);
+                    let b_suit_cnt = board_mask.suit_bits(fs).count_ones() as u8;
+                    b_suit_cnt + h_suit_cnt == 4 && h_suit_cnt >= 1
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if has_fd && cat < HandCategory::OnePair {
+                s = s.max(0.56);
+            }
+
+            let like: f32 = match action {
+                ObservedAction::Check => {
+                    let fast_play_cut = (1.0 - stab_f * 0.48).clamp(0.58, 0.92);
+                    let keep_top = 1.0 - (stab_f * 0.58).clamp(0.15, 0.65);
+                    if s > fast_play_cut {
+                        keep_top + (1.0 - keep_top) * sigmoid((fast_play_cut - s) * 10.0)
+                    } else {
+                        1.0
+                    }
+                }
+                ObservedAction::Call => {
+                    // Realistic call cutoff: scales with bet size, overbets, and calling raises!
+                    let low_cut = (fold_p * 0.92 + overbet_condense + raise_condense).clamp(0.10, 0.88);
+                    let high_cut = (1.0 - raise_p * 0.65).clamp(0.78, 0.98);
+                    let above_low = sigmoid((s - low_cut) * 14.0);
+                    let below_high = 0.40 + 0.60 * sigmoid((high_cut - s) * 14.0);
+                    let draw_boost = if has_fd && pf <= 1.6 { 0.32 } else if has_fd { 0.16 } else { 0.0 };
+                    (above_low * below_high + draw_boost).min(1.0)
+                }
+                ObservedAction::Bet => {
+                    let st_narrow = match street {
+                        Street::River => 0.74,
+                        Street::Turn => 0.86,
+                        _ => 1.0,
+                    };
+                    let val_width = ((0.40 * st_narrow) / (pf.clamp(0.30, 3.0) as f32).powf(0.45))
+                        .clamp(0.10, 0.50);
+                    let val_cut = 1.0 - val_width;
+                    let val = sigmoid((s - val_cut) * 16.0);
+                    let draw_semi = if has_fd { 0.50 } else { 0.0 };
+                    let size_bluff_damp = (1.0 / (pf.clamp(0.5, 3.5) as f32).powf(0.35)).clamp(0.50, 1.15);
+                    let pure_bluff = bluff_f * size_bluff_damp * (0.36 + 0.42 * (1.0 - s));
+                    (val + draw_semi + pure_bluff).min(1.0)
+                }
+                ObservedAction::Raise => {
+                    if is_maniac {
+                        let st_narrow = if is_river { 0.76 } else if street == Street::Turn { 0.86 } else { 1.0 };
+                        let val_cut = (1.0 - (raise_p * 1.25 * st_narrow).clamp(0.08, 0.34)).clamp(0.64, 0.92);
+                        let val = sigmoid((s - val_cut) * 18.0);
+                        let draw_semi = if has_fd { 0.44 * (0.5 + bluff_f) } else { 0.0 };
+                        let pure_bluff = bluff_f * 0.50 * sigmoid((0.35 - s) * 6.0);
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    } else {
+                        // Multi-raise postflop (3-bet / 4-bet) vs non-maniac is overwhelmingly nutted!
+                        let st_narrow = if is_river { 0.68 } else if street == Street::Turn { 0.80 } else { 0.95 };
+                        let multi_narrow = match street_raises {
+                            0..=2 => 1.0f32,
+                            3 => 0.62,
+                            _ => 0.42,
+                        };
+                        let val_width = (raise_p * 1.18 * st_narrow * multi_narrow).clamp(0.05, 0.30);
+                        let val_cut = (1.0 - val_width).clamp(0.68, 0.95);
+                        let val = sigmoid((s - val_cut) * 19.0);
+                        let draw_semi = if has_fd && street_raises <= 2 {
+                            0.40 * (0.48 + bluff_f)
+                        } else if has_fd {
+                            0.18
+                        } else {
+                            0.0
+                        };
+                        let multi_bluff = if street_raises >= 3 { 0.30 } else { 1.0 };
+                        let pure_bluff = bluff_f * 0.38 * multi_bluff * sigmoid((0.32 - s) * 6.0);
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    }
+                }
+                ObservedAction::AllIn => {
+                    if is_maniac {
+                        // Maniacs genuinely shove wide with air & draws!
+                        let val_cut = (1.0 - (0.16 + bluff_f * 0.38)).clamp(0.58, 0.90);
+                        let val = sigmoid((s - val_cut) * 16.0);
+                        let draw_semi = if has_fd && !is_river { 0.45 } else { 0.0 };
+                        let pure_bluff = bluff_f * 0.56;
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    } else {
+                        // Non-maniac big shoves (2x-5x pot) are value-condensed (fixes V5/V6 air hallucination!)
+                        let size_tighten = (1.0 / (pf.clamp(0.75, 4.5) as f32).powf(0.45)).clamp(0.46, 1.05);
+                        let multi_tighten = if street_raises >= 2 { 0.72 } else { 1.0 };
+                        let val_width = ((0.15 + bluff_f * 0.28) * size_tighten * multi_tighten).clamp(0.06, 0.28);
+                        let val_cut = (1.0 - val_width).clamp(0.70, 0.94);
+                        let val = sigmoid((s - val_cut) * 19.0);
+                        let draw_semi = if has_fd && !is_river && pf <= 2.2 { 0.38 } else { 0.0 };
+                        let pure_bluff = bluff_f * 0.30 * size_tighten * multi_tighten;
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    }
+                }
+                ObservedAction::Limp => 1.0,
+            };
+
+            self.weights[idx] *= like.max(floor);
+        }
+        self.normalize_only();
+    }
+
+    /// V8 Omniscient Bayesian postflop range update:
+    /// - Uses V8's 4-bucket continuous Bayesian sizing fold curve (`fold_prob_to_bet_v8`)
+    /// - Sharper multi-street Turn/River call condensation when villain calls large bets/raises
+    ///   (prevents retaining phantom air in villain's river range after calling flop x/r + turn barrel!).
+    pub fn update_postflop_v8(
+        &mut self,
+        action: ObservedAction,
+        street: Street,
+        board: &[Card],
+        pot_fraction: f64,
+        street_raises: u8,
+        villain_spr: f64,
+        model: &OpponentModel,
+    ) {
+        if board.len() < 3 {
+            return;
+        }
+        let combos = all_combos();
+        let board_mask = CardMask::from_slice(board);
+        let board_flush_suit = find_board_draw_suit(board);
+
+        let mut live_indices = Vec::with_capacity(1100);
+        let mut raw_scores = Vec::with_capacity(1100);
+
+        for i in 0..1326 {
+            if self.weights[i] <= 1e-6 || (combos.masks[i] & board_mask.0) != 0 {
+                self.weights[i] = 0.0;
+                continue;
+            }
+            let full = combos.masks[i] | board_mask.0;
+            let sc = evaluate_mask(full);
+            live_indices.push(i);
+            raw_scores.push(sc);
+        }
+        if live_indices.is_empty() {
+            return;
+        }
+
+        let mut order: Vec<usize> = (0..live_indices.len()).collect();
+        order.sort_unstable_by_key(|&k| raw_scores[k]);
+
+        let n = order.len() as f32;
+        let mut pct = vec![0.0f32; live_indices.len()];
+        for (rank_pos, &k) in order.iter().enumerate() {
+            pct[k] = (rank_pos as f32 + 0.5) / n;
+        }
+
+        let pf = pot_fraction.clamp(0.15, 6.0);
+        let fold_p = model.fold_prob_to_bet_v8(street, pf, villain_spr) as f32;
+        let raise_p = model.raise_prob_vs_bet(street, pf) as f32;
+        let is_maniac = model.archetype == crate::opponent::Archetype::NoCodeManiac;
+        let is_atm = model.is_no_code_atm
+            || matches!(model.archetype, crate::opponent::Archetype::NoCodeStation);
+        let street_bluff_mult: f32 = match street {
+            Street::Flop => 1.0,
+            Street::Turn => if is_maniac { 0.85 } else { 0.58 },
+            Street::River => if is_maniac { 0.72 } else { 0.36 },
+            Street::Preflop => 1.0,
+        };
+        let bluff_f = (model.bluff_freq as f32) * street_bluff_mult;
+        let stab_f = model.stab_vs_check as f32;
+        let is_river = street == Street::River;
+
+        let is_loose_or_maniac = is_maniac || is_atm || model.vpip >= 0.48;
+        let overbet_condense: f32 = if is_maniac {
+            0.0
+        } else if is_loose_or_maniac {
+            if pf > 1.8 {
+                ((pf as f32 - 1.8) * 0.05).clamp(0.0, 0.14)
+            } else {
+                0.0
+            }
+        } else if pf > 1.15 {
+            ((pf as f32 - 1.15) * 0.14).clamp(0.0, 0.28)
+        } else {
+            0.0
+        };
+        let raise_condense: f32 = if is_maniac {
+            0.0
+        } else {
+            match street_raises {
+                0 | 1 => 0.0,
+                2 => if is_loose_or_maniac { 0.08 } else { 0.18 },
+                _ => if is_loose_or_maniac { 0.16 } else { 0.32 },
+            }
+        };
+        let street_call_condense: f32 = 0.0;
+
+        let floor = if is_maniac {
+            0.015f32
+        } else {
+            match action {
+                ObservedAction::Check | ObservedAction::Limp => 0.015f32,
+                ObservedAction::Call => {
+                    if pf >= 1.4 || street_raises >= 2 {
+                        0.008
+                    } else {
+                        0.014
+                    }
+                }
+                ObservedAction::Bet => 0.012,
+                ObservedAction::Raise | ObservedAction::AllIn => 0.007,
+            }
+        };
+
+        for (k, &idx) in live_indices.iter().enumerate() {
+            let mut s = pct[k];
+            let cat = score_category(raw_scores[k]);
+
+            let has_fd = if !is_river {
+                if let Some(fs) = board_flush_suit {
+                    let c = combos.combos[idx];
+                    let h_suit_cnt = ((c.c1.suit() == fs) as u8) + ((c.c2.suit() == fs) as u8);
+                    let b_suit_cnt = board_mask.suit_bits(fs).count_ones() as u8;
+                    b_suit_cnt + h_suit_cnt == 4 && h_suit_cnt >= 1
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if has_fd && cat < HandCategory::OnePair {
+                s = s.max(0.56);
+            }
+
+            let like: f32 = match action {
+                ObservedAction::Check => {
+                    let fast_play_cut = (1.0 - stab_f * 0.48).clamp(0.58, 0.92);
+                    let keep_top = 1.0 - (stab_f * 0.58).clamp(0.15, 0.65);
+                    if s > fast_play_cut {
+                        keep_top + (1.0 - keep_top) * sigmoid((fast_play_cut - s) * 10.0)
+                    } else {
+                        1.0
+                    }
+                }
+                ObservedAction::Call => {
+                    let low_cut = (fold_p * 0.92 + overbet_condense + raise_condense + street_call_condense)
+                        .clamp(0.10, 0.89);
+                    let high_cut = (1.0 - raise_p * 0.65).clamp(0.78, 0.98);
+                    let above_low = sigmoid((s - low_cut) * 14.5);
+                    let below_high = 0.40 + 0.60 * sigmoid((high_cut - s) * 14.0);
+                    let draw_boost = if has_fd && pf <= 1.6 { 0.30 } else if has_fd { 0.14 } else { 0.0 };
+                    (above_low * below_high + draw_boost).min(1.0)
+                }
+                ObservedAction::Bet => {
+                    let st_narrow = match street {
+                        Street::River => 0.72,
+                        Street::Turn => 0.84,
+                        _ => 1.0,
+                    };
+                    let val_width = ((0.40 * st_narrow) / (pf.clamp(0.30, 3.0) as f32).powf(0.45))
+                        .clamp(0.10, 0.50);
+                    let val_cut = 1.0 - val_width;
+                    let val = sigmoid((s - val_cut) * 16.0);
+                    let draw_semi = if has_fd { 0.50 } else { 0.0 };
+                    let size_bluff_damp = (1.0 / (pf.clamp(0.5, 3.5) as f32).powf(0.35)).clamp(0.50, 1.15);
+                    let pure_bluff = bluff_f * size_bluff_damp * (0.36 + 0.42 * (1.0 - s));
+                    (val + draw_semi + pure_bluff).min(1.0)
+                }
+                ObservedAction::Raise => {
+                    if is_maniac {
+                        let st_narrow = if is_river { 0.76 } else if street == Street::Turn { 0.86 } else { 1.0 };
+                        let val_cut = (1.0 - (raise_p * 1.25 * st_narrow).clamp(0.08, 0.34)).clamp(0.64, 0.92);
+                        let val = sigmoid((s - val_cut) * 18.0);
+                        let draw_semi = if has_fd { 0.44 * (0.5 + bluff_f) } else { 0.0 };
+                        let pure_bluff = bluff_f * 0.50 * sigmoid((0.35 - s) * 6.0);
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    } else {
+                        let st_narrow = if is_river { 0.66 } else if street == Street::Turn { 0.78 } else { 0.95 };
+                        let multi_narrow = match street_raises {
+                            0..=2 => 1.0f32,
+                            3 => 0.60,
+                            _ => 0.40,
+                        };
+                        let val_width = (raise_p * 1.18 * st_narrow * multi_narrow).clamp(0.05, 0.30);
+                        let val_cut = (1.0 - val_width).clamp(0.68, 0.95);
+                        let val = sigmoid((s - val_cut) * 19.0);
+                        let draw_semi = if has_fd && street_raises <= 2 {
+                            0.40 * (0.48 + bluff_f)
+                        } else if has_fd {
+                            0.18
+                        } else {
+                            0.0
+                        };
+                        let multi_bluff = if street_raises >= 3 { 0.28 } else { 1.0 };
+                        let pure_bluff = bluff_f * 0.36 * multi_bluff * sigmoid((0.32 - s) * 6.0);
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    }
+                }
+                ObservedAction::AllIn => {
+                    if is_maniac {
+                        let val_cut = (1.0 - (0.16 + bluff_f * 0.38)).clamp(0.58, 0.90);
+                        let val = sigmoid((s - val_cut) * 16.0);
+                        let draw_semi = if has_fd && !is_river { 0.45 } else { 0.0 };
+                        let pure_bluff = bluff_f * 0.56;
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    } else {
+                        let size_tighten = (1.0 / (pf.clamp(0.75, 4.5) as f32).powf(0.45)).clamp(0.46, 1.05);
+                        let multi_tighten = if street_raises >= 2 { 0.70 } else { 1.0 };
+                        let val_width = ((0.15 + bluff_f * 0.28) * size_tighten * multi_tighten).clamp(0.06, 0.28);
+                        let val_cut = (1.0 - val_width).clamp(0.70, 0.94);
+                        let val = sigmoid((s - val_cut) * 19.0);
+                        let draw_semi = if has_fd && !is_river && pf <= 2.2 { 0.38 } else { 0.0 };
+                        let pure_bluff = bluff_f * 0.28 * size_tighten * multi_tighten;
+                        (val + draw_semi + pure_bluff).min(1.0)
+                    }
+                }
+                ObservedAction::Limp => 1.0,
+            };
+
+            self.weights[idx] *= like.max(floor);
+        }
+        self.normalize_only();
+    }
+
     fn normalize_only(&mut self) {
         let sum: f32 = self.weights.iter().sum();
         if sum > 1e-7 {

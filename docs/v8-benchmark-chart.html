@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 700;
+    font-family: var(--font-mono, monospace);
+    color: var(--success);
+  }
+  .kpi-val.neutral { color: var(--foreground); }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    margin-top: 2px;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .panel-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--muted-foreground);
+  }
+  .legend {
+    display: flex;
+    gap: 14px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+    margin-bottom: 10px;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+  .chart-wrap { width: 100%; height: 300px; }
+  svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-family: var(--font-mono, monospace);
+  }
+  th, td {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    text-align: right;
+  }
+  th:first-child, td:first-child {
+    text-align: left;
+    font-family: var(--font-sans, system-ui, sans-serif);
+    font-weight: 500;
+  }
+  th {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr.summary-row td {
+    font-weight: 700;
+    border-top: 1px solid var(--border);
+    background: var(--secondary);
+  }
+  .pos { color: var(--success); font-weight: 600; }
+  .neg { color: var(--destructive); }
+  .muted { color: var(--muted-foreground); }
+  @media (max-width: 560px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    th:nth-child(5), td:nth-child(5) { display: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">8-Pool Mean Gain</div>
+      <div class="kpi-val">+17.16</div>
+      <div class="kpi-sub">BB/100 (z = +4.59, p &lt; 1e-5)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Season 18 Meta</div>
+      <div class="kpi-val">+24.77</div>
+      <div class="kpi-sub">BB/100 (5/5 seeds, z = +2.57)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Real ATM Pool</div>
+      <div class="kpi-val">+41.45</div>
+      <div class="kpi-sub">BB/100 (z = +3.89)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Max Avg Latency</div>
+      <div class="kpi-val neutral">0.275 ms</div>
+      <div class="kpi-sub">32/32 tests · 240k paired hands</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-hdr">
+      <div class="panel-title">Paired Win-Rate Delta: Doppio V8 vs V7 (BB/100, 95% CI)</div>
+      <div class="panel-sub">5 seeds × 6,000 hands/pool (30k/strategy) · 5×10k 3v3 H2H</div>
+    </div>
+    <div class="legend">
+      <span><i class="swatch" style="background: var(--success)"></i>V8 Gain (BB/100)</span>
+      <span><i class="swatch" style="background: var(--destructive)"></i>V8 Trail (within noise)</span>
+      <span><i class="swatch" style="background: var(--muted-foreground); height: 2px;"></i>95% Paired CI</span>
+    </div>
+    <div class="chart-wrap">
+      <svg id="deltaChart" viewBox="0 0 680 300" preserveAspectRatio="xMidYMid meet"></svg>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-hdr">
+      <div class="panel-title">Full Paired Arena Breakdown (V7 vs V8)</div>
+      <div class="panel-sub">Offline solver only — excludes live Spectator Swarm &amp; Deep-Stack Fortress</div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Environment</th>
+          <th>V7</th>
+          <th>V8</th>
+          <th>Delta (V8-V7)</th>
+          <th>95% CI</th>
+          <th>Z</th>
+        </tr>
+      </thead>
+      <tbody id="tblBody"></tbody>
+    </table>
+  </div>
+
+<script>
+const rows = [
+  { name: 'real-atm',        v7: 383.56, v8: 425.02, d: 41.45, lo:  20.57, hi: 62.34, z:  3.89 },
+  { name: 'season18-meta',   v7: 300.51, v8: 325.28, d: 24.77, lo:   5.86, hi: 43.69, z:  2.57 },
+  { name: 'real-openpoker',  v7: 454.22, v8: 477.14, d: 22.91, lo:  -5.92, hi: 51.74, z:  1.56 },
+  { name: 'sharks',          v7: 138.74, v8: 161.37, d: 22.63, lo:   8.59, hi: 36.67, z:  3.16 },
+  { name: 'fish',            v7: 618.24, v8: 638.02, d: 19.78, lo:  -1.28, hi: 40.83, z:  1.84 },
+  { name: 'real-sharks',     v7: 384.31, v8: 397.35, d: 13.04, lo: -21.98, hi: 48.07, z:  0.73 },
+  { name: 'deep-openpoker',  v7: 461.22, v8: 461.13, d: -0.08, lo: -28.72, hi: 28.55, z: -0.01 },
+  { name: 'mixed',           v7: 572.96, v8: 565.70, d: -7.26, lo: -26.23, hi: 11.70, z: -0.75 },
+  { name: 'v8-vs-v7 (3v3)',  v7: null,   v8:  -4.27, d: -4.27, lo: -13.49, hi:  4.96, z: -0.91 },
+];
+
+const svg = document.getElementById('deltaChart');
+const NS = 'http://www.w3.org/2000/svg';
+const el = (tag, attrs, text) => {
+  const n = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  if (text !== undefined) n.textContent = text;
+  return n;
+};
+
+const padL = 122, padR = 54, padT = 8, padB = 26;
+const W = 680 - padL - padR;
+const H = 300 - padT - padB;
+const minX = -35, maxX = 68;
+const xOf = v => padL + ((v - minX) / (maxX - minX)) * W;
+const rowH = H / rows.length;
+
+[-20, 0, 20, 40, 60].forEach(tick => {
+  const x = xOf(tick);
+  svg.appendChild(el('line', {
+    x1: x, y1: padT, x2: x, y2: padT + H,
+    stroke: tick === 0 ? 'var(--foreground)' : 'var(--border)',
+    'stroke-width': tick === 0 ? '1.2' : '1',
+    'stroke-dasharray': tick === 0 ? '' : '3,3',
+    opacity: tick === 0 ? '0.65' : '0.8'
+  }));
+  svg.appendChild(el('text', {
+    x, y: padT + H + 16,
+    'text-anchor': 'middle',
+    fill: 'var(--muted-foreground)',
+    'font-size': '10',
+    'font-family': 'var(--font-mono, monospace)'
+  }, (tick > 0 ? '+' : '') + tick));
+});
+
+rows.forEach((r, i) => {
+  const cy = padT + i * rowH + rowH * 0.5;
+  const barH = Math.max(12, rowH * 0.52);
+  const x0 = xOf(0);
+  const xd = xOf(r.d);
+  const pos = r.d >= 0;
+
+  svg.appendChild(el('text', {
+    x: padL - 10, y: cy + 4,
+    'text-anchor': 'end',
+    fill: 'var(--foreground)',
+    'font-size': '11.5',
+    'font-weight': i < 5 ? '600' : '400'
+  }, r.name));
+
+  svg.appendChild(el('rect', {
+    x: Math.min(x0, xd),
+    y: cy - barH / 2,
+    width: Math.max(2, Math.abs(xd - x0)),
+    height: barH,
+    rx: 3,
+    fill: pos ? 'var(--success)' : 'var(--destructive)',
+    opacity: pos ? '0.82' : '0.65'
+  }));
+
+  const xLo = xOf(Math.max(minX, r.lo));
+  const xHi = xOf(Math.min(maxX, r.hi));
+  svg.appendChild(el('line', {
+    x1: xLo, y1: cy, x2: xHi, y2: cy,
+    stroke: 'var(--foreground)', 'stroke-width': '1.4', opacity: '0.65'
+  }));
+  [xLo, xHi].forEach(wx => {
+    svg.appendChild(el('line', {
+      x1: wx, y1: cy - 4, x2: wx, y2: cy + 4,
+      stroke: 'var(--foreground)', 'stroke-width': '1.4', opacity: '0.65'
+    }));
+  });
+
+  svg.appendChild(el('text', {
+    x: padL + W + 6, y: cy + 4,
+    'text-anchor': 'start',
+    fill: pos ? 'var(--success)' : 'var(--destructive)',
+    'font-size': '11',
+    'font-weight': '600',
+    'font-family': 'var(--font-mono, monospace)'
+  }, (r.d >= 0 ? '+' : '') + r.d.toFixed(1)));
+});
+
+const tb = document.getElementById('tblBody');
+rows.forEach(r => {
+  const tr = document.createElement('tr');
+  const fmt = v => v === null ? '—' : (v >= 0 ? '+' : '') + v.toFixed(2);
+  tr.innerHTML = `
+    <td>${r.name}</td>
+    <td>${fmt(r.v7)}</td>
+    <td>${fmt(r.v8)}</td>
+    <td class="${r.d >= 0 ? 'pos' : 'neg'}">${fmt(r.d)}</td>
+    <td class="muted">[${r.lo >= 0 ? '+' : ''}${r.lo.toFixed(1)}, ${r.hi >= 0 ? '+' : ''}${r.hi.toFixed(1)}]</td>
+    <td class="${r.z >= 1.96 ? 'pos' : 'muted'}">${r.z >= 0 ? '+' : ''}${r.z.toFixed(2)}</td>
+  `;
+  tb.appendChild(tr);
+});
+const sum = document.createElement('tr');
+sum.className = 'summary-row';
+sum.innerHTML = `
+  <td>8-Pool Mean (240k hands)</td>
+  <td>+414.22</td>
+  <td>+431.38</td>
+  <td class="pos">+17.16</td>
+  <td class="muted">p &lt; 0.000005</td>
+  <td class="pos">+4.59</td>
+`;
+tb.appendChild(sum);
+</script>
+</body>
+</html>

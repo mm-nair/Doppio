@@ -1,0 +1,179 @@
+{
+  "season18-meta": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 300.51,
+    "v8_bb100": 325.28,
+    "paired_difference_bb100": 24.77,
+    "paired_normal_95_ci": [
+      5.86,
+      43.69
+    ],
+    "paired_z": 2.57,
+    "seed_differences_bb100": [
+      22.89,
+      5.01,
+      26.5,
+      20.48,
+      48.97
+    ],
+    "v7_max_decision_ms": 0.284,
+    "v8_max_decision_ms": 0.258
+  },
+  "real-openpoker": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 454.22,
+    "v8_bb100": 477.14,
+    "paired_difference_bb100": 22.91,
+    "paired_normal_95_ci": [
+      -5.92,
+      51.74
+    ],
+    "paired_z": 1.56,
+    "seed_differences_bb100": [
+      76.46,
+      32.86,
+      13.02,
+      24.92,
+      -32.7
+    ],
+    "v7_max_decision_ms": 0.209,
+    "v8_max_decision_ms": 0.195
+  },
+  "deep-openpoker": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 461.22,
+    "v8_bb100": 461.13,
+    "paired_difference_bb100": -0.08,
+    "paired_normal_95_ci": [
+      -28.72,
+      28.55
+    ],
+    "paired_z": -0.01,
+    "seed_differences_bb100": [
+      38.76,
+      -7.56,
+      -17.15,
+      27.65,
+      -42.13
+    ],
+    "v7_max_decision_ms": 0.218,
+    "v8_max_decision_ms": 0.216
+  },
+  "real-sharks": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 384.31,
+    "v8_bb100": 397.35,
+    "paired_difference_bb100": 13.04,
+    "paired_normal_95_ci": [
+      -21.98,
+      48.07
+    ],
+    "paired_z": 0.73,
+    "seed_differences_bb100": [
+      -17.61,
+      12.53,
+      71.74,
+      -10.88,
+      9.44
+    ],
+    "v7_max_decision_ms": 0.178,
+    "v8_max_decision_ms": 0.168
+  },
+  "real-atm": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 383.56,
+    "v8_bb100": 425.02,
+    "paired_difference_bb100": 41.45,
+    "paired_normal_95_ci": [
+      20.57,
+      62.34
+    ],
+    "paired_z": 3.89,
+    "seed_differences_bb100": [
+      45.42,
+      68.02,
+      -1.1,
+      56.91,
+      38.02
+    ],
+    "v7_max_decision_ms": 0.251,
+    "v8_max_decision_ms": 0.253
+  },
+  "mixed": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 572.96,
+    "v8_bb100": 565.7,
+    "paired_difference_bb100": -7.26,
+    "paired_normal_95_ci": [
+      -26.23,
+      11.7
+    ],
+    "paired_z": -0.75,
+    "seed_differences_bb100": [
+      -36.55,
+      8.76,
+      -3.28,
+      13.57,
+      -18.79
+    ],
+    "v7_max_decision_ms": 0.21,
+    "v8_max_decision_ms": 0.214
+  },
+  "fish": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 618.24,
+    "v8_bb100": 638.02,
+    "paired_difference_bb100": 19.78,
+    "paired_normal_95_ci": [
+      -1.28,
+      40.83
+    ],
+    "paired_z": 1.84,
+    "seed_differences_bb100": [
+      32.25,
+      26.75,
+      9.22,
+      23.27,
+      7.39
+    ],
+    "v7_max_decision_ms": 0.184,
+    "v8_max_decision_ms": 0.191
+  },
+  "sharks": {
+    "hands_per_strategy": 30000,
+    "v7_bb100": 138.74,
+    "v8_bb100": 161.37,
+    "paired_difference_bb100": 22.63,
+    "paired_normal_95_ci": [
+      8.59,
+      36.67
+    ],
+    "paired_z": 3.16,
+    "seed_differences_bb100": [
+      13.71,
+      35.5,
+      32.18,
+      26.61,
+      5.15
+    ],
+    "v7_max_decision_ms": 0.303,
+    "v8_max_decision_ms": 0.275
+  },
+  "v8-vs-v7": {
+    "hands_per_seed": 10000,
+    "total_seat_hands_per_team": 150000,
+    "team_v8_avg_bb100_per_seat": -4.27,
+    "team_v8_seed_95_ci": [
+      -13.49,
+      4.96
+    ],
+    "per_seed_team_v8_bb100": [
+      -7.23,
+      0.32,
+      -9.92,
+      -15.91,
+      11.41
+    ],
+    "v8_max_decision_ms": 0.266
+  }
+}

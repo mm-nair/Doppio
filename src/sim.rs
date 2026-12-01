@@ -7,6 +7,7 @@ use crate::range::{hole_preflop_percentile, ObservedAction, RangeBelief};
 use crate::solver::{decide, DecisionContext, StrategyVersion, VillainState};
 use crate::solver_v4::decide_v4_with_models;
 use crate::solver_v5::decide_v5_with_models;
+use crate::solver_v8::decide_v8_with_models;
 use crate::v4_params::V4Models;
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -46,6 +47,11 @@ pub enum SimTablePreset {
     RealCliffSharks,
     DeepOpenPoker,
     V6VsV5,
+    V7VsV6,
+    /// Head-to-head A/B benchmark: 3x Doppio v8.0 (Omniscient) vs 3x Doppio v7.0 (Apex) alternating seats!
+    V8VsV7,
+    /// Season 18 live-calibrated meta: short-stacked 1.5k ATMs, 25%-fsml/78%-F3B cliff shark, min-click raise-war bot, deep Apex shark!
+    Season18Meta,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -56,6 +62,8 @@ enum SimBotKind {
     DoppioV4,
     DoppioV5,
     DoppioV6,
+    DoppioV7,
+    DoppioV8,
     CallingStation,
     GamblerManiac,
     TheRock,
@@ -64,6 +72,8 @@ enum SimBotKind {
     RealNoCodeATM,
     RealSvanCliffShark,
     RealSynapseShark,
+    Season18CliffShark,
+    Season18MinClickBot,
 }
 
 #[derive(Clone)]
@@ -119,6 +129,8 @@ pub fn run_simulation_with_v4_models(
         StrategyVersion::V4Trained => SimBotKind::DoppioV4,
         StrategyVersion::V5JekyllHyde => SimBotKind::DoppioV5,
         StrategyVersion::V6EligiblePot => SimBotKind::DoppioV6,
+        StrategyVersion::V7Apex => SimBotKind::DoppioV7,
+        StrategyVersion::V8Omniscient => SimBotKind::DoppioV8,
     };
     let hero_name = format!("Doppio_{}", strategy.label());
 
@@ -203,6 +215,22 @@ pub fn run_simulation_with_v4_models(
             ("Doppio_v4_C".into(), SimBotKind::DoppioV4, MacroClass::ApexShark, 300.0, 0.30),
             ("Doppio_v1_C".into(), SimBotKind::DoppioV1, MacroClass::ApexShark, 300.0, 0.30),
         ],
+        SimTablePreset::V8VsV7 => [
+            ("Doppio_v8_A".into(), SimBotKind::DoppioV8, MacroClass::ApexShark, 320.0, 0.32),
+            ("Doppio_v7_A".into(), SimBotKind::DoppioV7, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v8_B".into(), SimBotKind::DoppioV8, MacroClass::ApexShark, 320.0, 0.32),
+            ("Doppio_v7_B".into(), SimBotKind::DoppioV7, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v8_C".into(), SimBotKind::DoppioV8, MacroClass::ApexShark, 320.0, 0.32),
+            ("Doppio_v7_C".into(), SimBotKind::DoppioV7, MacroClass::ApexShark, 300.0, 0.30),
+        ],
+        SimTablePreset::V7VsV6 => [
+            ("Doppio_v7_A".into(), SimBotKind::DoppioV7, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v6_A".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v7_B".into(), SimBotKind::DoppioV7, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v6_B".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v7_C".into(), SimBotKind::DoppioV7, MacroClass::ApexShark, 300.0, 0.30),
+            ("Doppio_v6_C".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
+        ],
         SimTablePreset::V6VsV5 => [
             ("Doppio_v6_A".into(), SimBotKind::DoppioV6, MacroClass::ApexShark, 300.0, 0.30),
             ("Doppio_v5_A".into(), SimBotKind::DoppioV5, MacroClass::ApexShark, 300.0, 0.30),
@@ -242,6 +270,14 @@ pub fn run_simulation_with_v4_models(
             ("RealSvan_2".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 290.0, 0.31),
             ("RealSynapse_2".into(), SimBotKind::RealSynapseShark, MacroClass::ApexShark, 440.0, 0.33),
             ("RealSvan_3".into(), SimBotKind::RealSvanCliffShark, MacroClass::Shark, 260.0, 0.30),
+        ],
+        SimTablePreset::Season18Meta => [
+            (hero_name, hero_kind, MacroClass::ApexShark, 320.0, 0.33),
+            ("S18_ShortATM_1".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -390.0, 0.15),
+            ("S18_JonasCliff".into(), SimBotKind::Season18CliffShark, MacroClass::ApexShark, 380.0, 0.33),
+            ("S18_MinClickBot".into(), SimBotKind::Season18MinClickBot, MacroClass::SelfHostedFish, -140.0, 0.21),
+            ("S18_Synapse".into(), SimBotKind::RealSynapseShark, MacroClass::ApexShark, 560.0, 0.34),
+            ("S18_ShortATM_2".into(), SimBotKind::RealNoCodeATM, MacroClass::NoCodeFish, -410.0, 0.15),
         ],
     };
 
@@ -302,11 +338,14 @@ pub fn run_simulation_with_v4_models(
                     SimBotKind::DoppioV2
                         | SimBotKind::DoppioV3
                         | SimBotKind::DoppioV4
+                        | SimBotKind::DoppioV7
+                        | SimBotKind::DoppioV8
                         | SimBotKind::DoppioV6
                         | SimBotKind::DoppioV5
                         | SimBotKind::SharpReg
                         | SimBotKind::RealSvanCliffShark
                         | SimBotKind::RealSynapseShark
+                        | SimBotKind::Season18CliffShark
                 ) {
                     5_000
                 } else {
@@ -314,6 +353,15 @@ pub fn run_simulation_with_v4_models(
                 };
                 let buyin = if preset == SimTablePreset::DeepOpenPoker && seat != 0 && lineup[seat].2 != MacroClass::NoCodeFish {
                     50_000
+                } else if preset == SimTablePreset::Season18Meta {
+                    match seat {
+                        0 => 6_500,
+                        1 | 5 => 1_500, // Short-stacked rebuy ATMs (triggers Phantom-Stack & Zero-SPR!)
+                        2 => 5_500,
+                        3 => 2_200,
+                        4 => 8_000,
+                        _ => buyin,
+                    }
                 } else {
                     buyin
                 };
@@ -404,6 +452,7 @@ pub fn run_simulation_with_v4_models(
             let mut last_aggressor: Option<usize> = None;
             let mut checked_before = false;
             let mut bet_on_street = false;
+            let mut street_raises = 0u8;
             let mut cur_street_bet_sz = 0i64;
             let mut cur_street_pot_before = pot;
 
@@ -447,7 +496,9 @@ pub fn run_simulation_with_v4_models(
                     | SimBotKind::DoppioV3
                     | SimBotKind::DoppioV4
                     | SimBotKind::DoppioV6
-                        | SimBotKind::DoppioV5 => {
+                    | SimBotKind::DoppioV7
+                    | SimBotKind::DoppioV8
+                    | SimBotKind::DoppioV5 => {
                         let act_strat = match players[actor].kind {
                             SimBotKind::DoppioV1 => StrategyVersion::V1Original,
                             SimBotKind::DoppioV2 => StrategyVersion::V2Heuristic,
@@ -455,6 +506,8 @@ pub fn run_simulation_with_v4_models(
                             SimBotKind::DoppioV4 => StrategyVersion::V4Trained,
                             SimBotKind::DoppioV5 => StrategyVersion::V5JekyllHyde,
                             SimBotKind::DoppioV6 => StrategyVersion::V6EligiblePot,
+                            SimBotKind::DoppioV7 => StrategyVersion::V7Apex,
+                            SimBotKind::DoppioV8 => StrategyVersion::V8Omniscient,
                             _ => unreachable!(),
                         };
                         let t0 = Instant::now();
@@ -495,6 +548,7 @@ pub fn run_simulation_with_v4_models(
                             villains: v_list,
                             preflop_raises,
                             preflop_limpers,
+                            street_raises: if street == Street::Preflop { preflop_raises } else { street_raises },
                             hero_was_aggressor_prev_street: prev_street_aggressor == Some(actor)
                                 || (street == Street::Flop && preflop_aggressor == Some(actor)),
                             players_behind_to_act: behind,
@@ -511,6 +565,11 @@ pub fn run_simulation_with_v4_models(
                         } else if act_strat == StrategyVersion::V5JekyllHyde {
                             match v4_models {
                                 Some(m) => decide_v5_with_models(&ctx, m),
+                                None => decide(&ctx),
+                            }
+                        } else if act_strat == StrategyVersion::V8Omniscient {
+                            match v4_models {
+                                Some(m) => decide_v8_with_models(&ctx, m),
                                 None => decide(&ctx),
                             }
                         } else {
@@ -596,13 +655,45 @@ pub fn run_simulation_with_v4_models(
                                 ChosenAction::AllIn => p_stack.max(1) as f64,
                                 _ => to_call.max(1) as f64,
                             };
-                            players[actor].range.update_postflop(
-                                oa,
-                                street,
-                                &board,
-                                sz / pot_before_act.max(bb) as f64,
-                                &model,
-                            );
+                            if strategy == StrategyVersion::V8Omniscient {
+                                let pf = if oa == ObservedAction::Call && bet_on_street {
+                                    (cur_street_bet_sz as f64) / (cur_street_pot_before.max(bb) as f64)
+                                } else {
+                                    sz / pot_before_act.max(bb) as f64
+                                };
+                                let v_spr = (p_stack.max(0) as f64) / (pot_before_act.max(bb) as f64);
+                                players[actor].range.update_postflop_v8(
+                                    oa,
+                                    street,
+                                    &board,
+                                    pf,
+                                    street_raises,
+                                    v_spr,
+                                    &model,
+                                );
+                            } else if strategy == StrategyVersion::V7Apex {
+                                let pf = if oa == ObservedAction::Call && bet_on_street {
+                                    (cur_street_bet_sz as f64) / (cur_street_pot_before.max(bb) as f64)
+                                } else {
+                                    sz / pot_before_act.max(bb) as f64
+                                };
+                                players[actor].range.update_postflop_v7(
+                                    oa,
+                                    street,
+                                    &board,
+                                    pf,
+                                    street_raises,
+                                    &model,
+                                );
+                            } else {
+                                players[actor].range.update_postflop(
+                                    oa,
+                                    street,
+                                    &board,
+                                    sz / pot_before_act.max(bb) as f64,
+                                    &model,
+                                );
+                            }
                         }
                     }
                 }
@@ -645,10 +736,16 @@ pub fn run_simulation_with_v4_models(
                         if new_bet > current_bet {
                             last_raise_inc = (new_bet - current_bet).max(last_raise_inc);
                             current_bet = new_bet;
-                            if !bet_on_street {
+                            if !bet_on_street
+                                || matches!(
+                                    strategy,
+                                    StrategyVersion::V7Apex | StrategyVersion::V8Omniscient
+                                )
+                            {
                                 cur_street_pot_before = pot_before_act;
                             }
                             bet_on_street = true;
+                            street_raises = street_raises.saturating_add(1);
                             cur_street_bet_sz = pay;
                             last_aggressor = Some(actor);
                             if street == Street::Preflop {
@@ -672,10 +769,16 @@ pub fn run_simulation_with_v4_models(
                         if new_bet > current_bet {
                             last_raise_inc = (new_bet - current_bet).max(last_raise_inc);
                             current_bet = new_bet;
-                            if !bet_on_street {
+                            if !bet_on_street
+                                || matches!(
+                                    strategy,
+                                    StrategyVersion::V7Apex | StrategyVersion::V8Omniscient
+                                )
+                            {
                                 cur_street_pot_before = pot_before_act;
                             }
                             bet_on_street = true;
+                            street_raises = street_raises.saturating_add(1);
                             cur_street_bet_sz = pay;
                             last_aggressor = Some(actor);
                             if street == Street::Preflop {
@@ -937,11 +1040,7 @@ fn update_sim_hud(
             let faced_frac = (cur_bet_sz as f64) / (cur_pot_before.max(bb) as f64);
             match action {
                 ChosenAction::Fold => {
-                    if faced_frac <= 0.55 {
-                        prof.fold_vs_small_bet.record(true);
-                    } else if faced_frac >= 0.88 {
-                        prof.fold_vs_big_bet.record(true);
-                    }
+                    prof.record_sizing_response(faced_frac, true);
                     match street {
                         Street::Flop => prof.fold_to_cbet.record(true),
                         Street::Turn => prof.fold_to_turn_bet.record(true),
@@ -959,11 +1058,7 @@ fn update_sim_hud(
                 }
                 ChosenAction::Call => {
                     prof.postflop_agg.record(false);
-                    if faced_frac <= 0.55 {
-                        prof.fold_vs_small_bet.record(false);
-                    } else if faced_frac >= 0.88 {
-                        prof.fold_vs_big_bet.record(false);
-                    }
+                    prof.record_sizing_response(faced_frac, false);
                     match street {
                         Street::Flop => prof.fold_to_cbet.record(false),
                         Street::Turn => prof.fold_to_turn_bet.record(false),
@@ -1258,12 +1353,91 @@ fn sim_villain_decide(
                     ChosenAction::Fold
                 }
             }
+            SimBotKind::Season18CliffShark => {
+                // Calibrated to Season 18 Top-15 sharks (#2 jonasbischoff07, #6 potoddsgeorge, #11 Triplo):
+                // Wide opens, ~78% fold to 3bet, ~25% fold vs small bets, ~78% fold vs big bets!
+                if pf_raises == 0 {
+                    let open_cut = match pos {
+                        Position::Utg => 0.70,
+                        Position::Hj => 0.62,
+                        Position::Co => 0.52,
+                        Position::Btn => 0.40,
+                        Position::Sb => 0.44,
+                        Position::Bb => 0.48,
+                    };
+                    if pct >= open_cut && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((bb as f64 * 2.5) as i64).clamp(mn, mx));
+                    }
+                    if to_call == 0 {
+                        return ChosenAction::Check;
+                    }
+                    return ChosenAction::Fold;
+                }
+                if pf_raises == 1 {
+                    if (pct >= 0.90 || (pct >= 0.76 && u < 0.14)) && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise(((to_call as f64 * 3.0) as i64).clamp(mn, mx));
+                    }
+                    let call_cut = if matches!(pos, Position::Sb | Position::Bb) {
+                        0.60
+                    } else {
+                        0.68
+                    };
+                    if pct >= call_cut && to_call <= bb * 6 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                // High Fold-to-3Bet (~78%): only continues with top ~10% of hands!
+                if pct >= 0.91 && to_call <= bb * 16 {
+                    ChosenAction::Call
+                } else if pct >= 0.96 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+            SimBotKind::Season18MinClickBot => {
+                // Calibrated to live `v11`/raise-war bots (1dc20a50, 2b86d67a):
+                // Engages in preflop min-click raise wars (4bet/5bet/6bet) with top 14% hands,
+                // and calls wide preflop otherwise!
+                if pf_raises == 0 {
+                    if pct >= 0.56 && legal.raise_bounds.is_some() {
+                        let (mn, mx) = legal.raise_bounds.unwrap();
+                        return ChosenAction::Raise((bb * 2).clamp(mn, mx));
+                    }
+                    if to_call == 0 {
+                        return ChosenAction::Check;
+                    }
+                    if pct >= 0.34 {
+                        return ChosenAction::Call;
+                    }
+                    return ChosenAction::Fold;
+                }
+                if pct >= 0.86 && pf_raises < 6 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(mn.min(mx));
+                }
+                if pct >= 0.92 {
+                    return ChosenAction::Call;
+                }
+                if pf_raises == 1 && pct >= 0.45 && to_call <= bb * 5 {
+                    ChosenAction::Call
+                } else if pct >= 0.78 && to_call <= bb * 12 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
             SimBotKind::DoppioV1
             | SimBotKind::DoppioV2
             | SimBotKind::DoppioV3
             | SimBotKind::DoppioV4
             | SimBotKind::DoppioV6
-                        | SimBotKind::DoppioV5 => unreachable!(),
+            | SimBotKind::DoppioV5
+            | SimBotKind::DoppioV7
+            | SimBotKind::DoppioV8 => unreachable!(),
         }
     }
 
@@ -1543,11 +1717,92 @@ fn sim_villain_decide(
                 }
             }
         }
+        SimBotKind::Season18CliffShark => {
+            // Season 18 Top-15 cliff shark (#2 jonasbischoff07, #6 potoddsgeorge, #11 Triplo):
+            // ~25% fold vs small bets (missed by V7's <=0.22 bug!), ~42% vs medium, ~78% vs >=0.88x pot!
+            let bet_frac = (to_call as f64) / (pot_f - to_call as f64).max(bb as f64);
+            if to_call == 0 {
+                if (strength >= 0.48 || u < 0.44) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    let f = if strength >= 0.82 {
+                        0.82
+                    } else if strength >= 0.64 {
+                        0.55
+                    } else if u < 0.20 {
+                        1.00
+                    } else {
+                        0.35
+                    };
+                    return ChosenAction::Raise(((pot_f * f) as i64).clamp(mn, mx));
+                }
+                ChosenAction::Check
+            } else if bet_frac <= 0.55 {
+                // Folds ~25% vs small bets (above V7's 0.22 cliff gate, caught by V8!)
+                if (strength >= 0.80 || u < 0.12) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.7) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.36 || u < 0.62 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            } else if bet_frac >= 0.88 {
+                // Sharp cliff: folds ~78% vs >=0.88x pot!
+                if strength >= 0.86 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.5) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.76 || (strength >= 0.64 && u < 0.34) {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            } else {
+                if strength >= 0.82 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((to_call as f64 * 2.6) as i64).clamp(mn, mx));
+                }
+                if strength >= 0.48 || u < 0.28 {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+        }
+        SimBotKind::Season18MinClickBot => {
+            // Sticky at low SPR (calls off when pot-committed with any pair/draw), otherwise
+            // bets medium/strong hands and folds junk at high SPR.
+            let spr_approx = legal.all_in_amount.unwrap_or(0) as f64 / pot_f;
+            if to_call == 0 {
+                if (strength >= 0.54 || u < 0.28) && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(((pot_f * 0.60) as i64).clamp(mn, mx));
+                }
+                ChosenAction::Check
+            } else {
+                // Pot-committed at low SPR (< 0.6): calls almost everything!
+                if spr_approx < 0.60 && (strength >= 0.24 || u < 0.78) {
+                    return ChosenAction::Call;
+                }
+                if strength >= 0.80 && u < 0.35 && legal.raise_bounds.is_some() {
+                    let (mn, mx) = legal.raise_bounds.unwrap();
+                    return ChosenAction::Raise(mn.min(mx));
+                }
+                if strength >= 0.42 || (pot_odds < 0.30 && strength >= 0.24) {
+                    ChosenAction::Call
+                } else {
+                    ChosenAction::Fold
+                }
+            }
+        }
         SimBotKind::DoppioV1
         | SimBotKind::DoppioV2
         | SimBotKind::DoppioV3
         | SimBotKind::DoppioV4
         | SimBotKind::DoppioV6
-                        | SimBotKind::DoppioV5 => unreachable!(),
+        | SimBotKind::DoppioV5
+        | SimBotKind::DoppioV7
+        | SimBotKind::DoppioV8 => unreachable!(),
     }
 }

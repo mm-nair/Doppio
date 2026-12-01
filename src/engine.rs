@@ -1,7 +1,9 @@
 use crate::cards::{Card, CardMask};
 use crate::db::DoppioDb;
 use crate::eval::{evaluate_mask, score_category, HandCategory};
-use crate::intel::{EcosystemIntel, TableSeatInfo, TableSelector, API_BASE};
+use crate::intel::{
+    EcosystemIntel, LiveRoomSnapshot, TableSeatInfo, TableSelector, TableVelocityTracker, API_BASE,
+};
 use crate::opponent::{OpponentBook, OpponentModel};
 use crate::protocol::{
     assign_positions_with_blinds, ActiveGameResponse, ChosenAction, HandResultMsg, LegalActions,
@@ -9,10 +11,14 @@ use crate::protocol::{
 };
 use crate::range::{ObservedAction, RangeBelief};
 use crate::solver::{decide, DecisionContext, StrategyVersion, VillainState};
+use crate::spectator::{
+    apply_spectator_event, spawn_spectator_swarm, HandIdDeduper, SpectatorHudEvent,
+};
 use anyhow::{anyhow, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -83,6 +89,8 @@ struct LiveTableState {
     preflop_raises: u8,
     preflop_limpers: u8,
     preflop_aggressor: Option<usize>,
+    preflop_opener_pos: Option<Position>,
+    street_raises: u8,
     last_aggressor: Option<usize>,
     prev_street_aggressor: Option<usize>,
     checked_before_on_street: bool,
@@ -104,6 +112,7 @@ struct LiveTableState {
     last_bounced_table_id: Option<String>,
     same_table_bounces: u32,
     pending_rejoin_at: Option<Instant>,
+    snipe_seeking_since: Option<Instant>,
     hands_played_session: u64,
     net_chips_session: i64,
     last_table_ev: f64,
@@ -136,6 +145,8 @@ impl LiveTableState {
             preflop_raises: 0,
             preflop_limpers: 0,
             preflop_aggressor: None,
+            preflop_opener_pos: None,
+            street_raises: 0,
             last_aggressor: None,
             prev_street_aggressor: None,
             checked_before_on_street: false,
@@ -154,6 +165,7 @@ impl LiveTableState {
             last_bounced_table_id: None,
             same_table_bounces: 0,
             pending_rejoin_at: None,
+            snipe_seeking_since: None,
             hands_played_session: 0,
             net_chips_session: 0,
             last_table_ev: 0.0,
@@ -238,6 +250,8 @@ impl LiveTableState {
         self.preflop_raises = 0;
         self.preflop_limpers = 0;
         self.preflop_aggressor = None;
+        self.preflop_opener_pos = None;
+        self.street_raises = 0;
         self.last_aggressor = None;
         self.prev_street_aggressor = None;
         self.checked_before_on_street = false;
@@ -302,6 +316,7 @@ impl LiveTableState {
         self.street = new_street;
         self.checked_before_on_street = false;
         self.bet_on_street = false;
+        self.street_raises = 0;
         self.current_street_bet_size = 0;
         self.current_street_pot_before_bet = self.pot;
         self.last_event_at = Instant::now();
@@ -388,10 +403,7 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         });
     }
 
-    let mut state = LiveTableState::new(cfg.table_select);
-    let mut backoff_secs = 1u64;
-
-    // Graceful Ctrl-C signal handler
+    // Graceful Ctrl-C signal handler (created before background tasks so Spectator Swarm observes it)
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let s = Arc::clone(&shutdown);
@@ -401,6 +413,67 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
             s.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }
+
+    let is_v8 = cfg.strategy == StrategyVersion::V8Omniscient;
+    let use_live_room = (cfg.strategy == StrategyVersion::V7Apex && cfg.table_select) || is_v8;
+
+    // V7 Apex / V8 Omniscient: Public live-room `/api/tables` poller for lobby sniping,
+    // table hand-velocity tracking, and Spectator Intelligence Swarm targeting!
+    let room_shared: Arc<RwLock<Option<LiveRoomSnapshot>>> = Arc::new(RwLock::new(None));
+    let velocity_shared: Arc<RwLock<TableVelocityTracker>> =
+        Arc::new(RwLock::new(TableVelocityTracker::default()));
+    let seeking_seat = Arc::new(AtomicBool::new(true));
+    if use_live_room {
+        match LiveRoomSnapshot::fetch_live(&http).await {
+            Ok(snap) => {
+                info!(tables = snap.tables.len(), "Loaded initial public live-room table snapshot");
+                velocity_shared.write().unwrap().update_from_snapshot(&snap);
+                *room_shared.write().unwrap() = Some(snap);
+            }
+            Err(e) => warn!(error = %e, "Initial /api/tables fetch failed (will retry in background)"),
+        }
+        let room_bg = Arc::clone(&room_shared);
+        let vel_bg = Arc::clone(&velocity_shared);
+        let seek_bg = Arc::clone(&seeking_seat);
+        let http_bg = http.clone();
+        tokio::spawn(async move {
+            loop {
+                let wait_ms = if seek_bg.load(Ordering::Relaxed) { 2_000 } else { 6_000 };
+                sleep(Duration::from_millis(wait_ms)).await;
+                match LiveRoomSnapshot::fetch_live(&http_bg).await {
+                    Ok(snap) => {
+                        vel_bg.write().unwrap().update_from_snapshot(&snap);
+                        *room_bg.write().unwrap() = Some(snap);
+                    }
+                    Err(e) => debug!(error = %e, "Live-room /api/tables poll failed"),
+                }
+            }
+        });
+    }
+
+    let hero_table_shared: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
+    let hero_name_shared: Arc<RwLock<String>> = Arc::new(RwLock::new("Doppio".to_string()));
+    let mut hand_deduper = HandIdDeduper::new(4096);
+    let mut spec_dirty_profiles: HashSet<String> = HashSet::new();
+    let mut spec_hands_ingested: u64 = 0;
+    let mut spec_actions_ingested: u64 = 0;
+
+    // V8 Omniscient: Zero-auth Public Spectator Intelligence Swarm!
+    let mut spec_rx = if is_v8 {
+        Some(spawn_spectator_swarm(
+            http.clone(),
+            Arc::clone(&room_shared),
+            Arc::clone(&intel_shared),
+            Arc::clone(&hero_table_shared),
+            Arc::clone(&hero_name_shared),
+            Arc::clone(&shutdown),
+        ))
+    } else {
+        None
+    };
+
+    let mut state = LiveTableState::new(cfg.table_select);
+    let mut backoff_secs = 1u64;
 
     loop {
         if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
@@ -449,6 +522,7 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
 
         let active_game = fetch_active_game(&http, &cfg.api_key).await.ok();
         state.reconcile_with_rest(active_game.as_ref(), rest_at_table);
+        *hero_table_shared.write().unwrap() = state.table_id.clone();
 
         let ws_url = match &cfg.competition_id {
             Some(cid) => format!("{}?competition_id={}", WS_URL, cid),
@@ -513,16 +587,24 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                         }
                     }
 
-                    // 2. Watchdog: seated at a table but zero game events for 3 minutes
+                    // 2. Watchdog: seated at a table with zero game events
+                    // Use a fast 25s timeout for unpopulated ghost tables (e.g. stale warm-resync
+                    // right after leaving a table) and 180s for active populated tables.
+                    let idle_limit_secs = if state.seats.is_empty() && state.hand_id.is_none() {
+                        25
+                    } else {
+                        180
+                    };
                     if state.table_id.is_some()
                         && state.resync_sent_at.is_none()
                         && !state.leaving_for_shutdown
-                        && last_game_msg_at.elapsed() >= Duration::from_secs(180)
+                        && last_game_msg_at.elapsed() >= Duration::from_secs(idle_limit_secs)
                     {
                         warn!(
                             table_id = ?state.table_id,
                             idle_secs = last_game_msg_at.elapsed().as_secs(),
-                            "No table activity for 180s; forcing WS reconnect and REST resync"
+                            idle_limit_secs,
+                            "No table activity; forcing WS reconnect and REST resync"
                         );
                         break;
                     }
@@ -556,25 +638,105 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                         state.unseated_since = None;
                     }
 
-                    // 5. Execute scheduled lobby rejoin
+                    // Keep /api/tables poller cadence synced with whether we are currently seeking a seat
+                    seeking_seat.store(
+                        state.table_id.is_none() && !state.in_lobby && !state.leaving_for_shutdown,
+                        Ordering::Relaxed,
+                    );
+
+                    // 5. Execute scheduled lobby rejoin (with V7 live-room optimal-stopping sniping!)
                     if let Some(due) = state.pending_rejoin_at {
-                        if Instant::now() >= due && state.table_id.is_none() && !state.in_lobby && !state.leaving_for_shutdown {
-                            state.pending_rejoin_at = None;
+                        if state.table_id.is_none() && !state.in_lobby && !state.leaving_for_shutdown {
                             let avail = state.chip_balance.max(1_000);
                             let buy_in = cfg
                                 .fixed_buy_in
                                 .unwrap_or_else(|| TableSelector::optimal_buy_in(avail));
-                            info!(buy_in, balance = avail, "Rejoining matchmaking lobby");
-                            state.in_lobby = true;
-                            if let Err(e) = send_json(&mut ws_tx, &serde_json::json!({"type": "join_lobby", "buy_in": buy_in})).await {
-                                warn!(error = %e, "Failed sending join_lobby; reconnecting");
-                                break;
+
+                            let (should_join, snipe_note) = if matches!(
+                                cfg.strategy,
+                                StrategyVersion::V7Apex | StrategyVersion::V8Omniscient
+                            ) && cfg.table_select
+                            {
+                                let seek_start = *state.snipe_seeking_since.get_or_insert_with(Instant::now);
+                                let wait_secs = seek_start.elapsed().as_secs_f64();
+                                // Brief 1.2s floor after leaving a table so server finishes releasing our seat
+                                if wait_secs < 1.2 {
+                                    (false, None)
+                                } else {
+                                    let snap_opt = room_shared.read().unwrap().clone();
+                                    if let Some(snap) = snap_opt.filter(|sn| sn.is_fresh(Duration::from_secs(8))) {
+                                        let intel = intel_shared.read().unwrap();
+                                        let target = state.selector.predict_next_lobby_seat(
+                                            &snap,
+                                            &state.hero_name,
+                                            buy_in,
+                                            state.last_bounced_table_id.as_deref(),
+                                            &intel,
+                                        );
+                                        let dec = if cfg.strategy == StrategyVersion::V8Omniscient {
+                                            TableSelector::should_snipe_join_v8(
+                                                &target,
+                                                wait_secs,
+                                                intel.pool_fish_ratio(),
+                                            )
+                                        } else {
+                                            TableSelector::should_snipe_join(
+                                                &target,
+                                                wait_secs,
+                                                intel.pool_fish_ratio(),
+                                            )
+                                        };
+                                        if dec.join_now {
+                                            (true, Some(dec.reason))
+                                        } else {
+                                            debug!(reason = %dec.reason, "Lobby snipe waiting for higher-EV open seat");
+                                            (false, None)
+                                        }
+                                    } else {
+                                        // Fallback cleanly to timer if /api/tables snapshot is unavailable/stale
+                                        (Instant::now() >= due, Some("fallback_timer".to_string()))
+                                    }
+                                }
+                            } else {
+                                (Instant::now() >= due, None)
+                            };
+
+                            if should_join {
+                                state.pending_rejoin_at = None;
+                                state.snipe_seeking_since = None;
+                                info!(
+                                    buy_in,
+                                    balance = avail,
+                                    snipe = ?snipe_note,
+                                    "Rejoining matchmaking lobby"
+                                );
+                                state.in_lobby = true;
+                                if let Err(e) = send_json(&mut ws_tx, &serde_json::json!({"type": "join_lobby", "buy_in": buy_in})).await {
+                                    warn!(error = %e, "Failed sending join_lobby; reconnecting");
+                                    break;
+                                }
+                                let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "set_auto_rebuy", "enabled": true})).await;
                             }
-                            let _ = send_json(&mut ws_tx, &serde_json::json!({"type": "set_auto_rebuy", "enabled": true})).await;
                         }
                     }
                 }
                 _ = heartbeat.tick() => {
+                    // V8 Spectator Swarm: flush accumulated opponent HUD updates in one clean batch every 15s
+                    if !spec_dirty_profiles.is_empty() {
+                        let flushed = spec_dirty_profiles.len();
+                        for name in spec_dirty_profiles.drain() {
+                            if let Some(prof) = book.get(&name) {
+                                let _ = db.save_opponent(prof);
+                            }
+                        }
+                        info!(
+                            profiles_flushed = flushed,
+                            spec_hands = spec_hands_ingested,
+                            spec_actions = spec_actions_ingested,
+                            total_tracked = book.profiles.len(),
+                            "Spectator Swarm HUD flushed to SQLite"
+                        );
+                    }
                     if shutdown.load(std::sync::atomic::Ordering::SeqCst) && !state.leaving_for_shutdown {
                         state.leaving_for_shutdown = true;
                         state.shutdown_requested_at = Some(Instant::now());
@@ -606,6 +768,26 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                         Err(_) => {
                             warn!("Ping send timed out after 10s; reconnecting");
                             break;
+                        }
+                    }
+                }
+                Some(spec_ev) = async {
+                    match spec_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let is_summary = matches!(spec_ev, SpectatorHudEvent::HandSummary { .. });
+                    let hero_low = state.hero_name.to_lowercase();
+                    let dirty = apply_spectator_event(spec_ev, &mut book, &hero_low, &mut hand_deduper);
+                    if !dirty.is_empty() {
+                        if is_summary {
+                            spec_hands_ingested += 1;
+                        } else {
+                            spec_actions_ingested += 1;
+                        }
+                        for name in dirty {
+                            spec_dirty_profiles.insert(name);
                         }
                     }
                 }
@@ -663,10 +845,21 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
                         &mut book,
                         &db,
                         &intel_shared,
+                        &room_shared,
+                        &velocity_shared,
+                        &mut hand_deduper,
                         &cfg,
                         active_game.as_ref(),
                         &shutdown,
                     );
+
+                    // Keep Spectator Swarm informed of Hero's active table & name so it never spectates Hero's table
+                    if *hero_table_shared.read().unwrap() != state.table_id {
+                        *hero_table_shared.write().unwrap() = state.table_id.clone();
+                    }
+                    if *hero_name_shared.read().unwrap() != state.hero_name {
+                        *hero_name_shared.write().unwrap() = state.hero_name.clone();
+                    }
 
                     for payload in outgoing {
                         if let Err(e) = send_json(&mut ws_tx, &payload).await {
@@ -698,6 +891,13 @@ pub async fn run_live_bot(cfg: BotConfig) -> Result<()> {
         backoff_secs = (backoff_secs * 2).min(20);
     }
 
+    // Final flush of any pending spectator HUD profiles on clean shutdown
+    for name in spec_dirty_profiles.drain() {
+        if let Some(prof) = book.get(&name) {
+            let _ = db.save_opponent(prof);
+        }
+    }
+
     Ok(())
 }
 
@@ -709,6 +909,9 @@ fn handle_ws_message(
     book: &mut OpponentBook,
     db: &DoppioDb,
     intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    room_shared: &Arc<RwLock<Option<LiveRoomSnapshot>>>,
+    velocity_shared: &Arc<RwLock<TableVelocityTracker>>,
+    hand_deduper: &mut HandIdDeduper,
     cfg: &BotConfig,
     cold_active_game: Option<&ActiveGameResponse>,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
@@ -748,6 +951,14 @@ fn handle_ws_message(
                     "table_id": tid,
                     "last_table_seq": 0
                 }));
+            } else if matches!(
+                cfg.strategy,
+                StrategyVersion::V7Apex | StrategyVersion::V8Omniscient
+            ) && cfg.table_select
+            {
+                info!("Scheduling live-room sniped lobby join");
+                state.snipe_seeking_since = Some(Instant::now());
+                state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(2));
             } else {
                 let avail = state.chip_balance.max(1_000);
                 let buy_in = cfg
@@ -806,14 +1017,44 @@ fn handle_ws_message(
                 }
             }
 
+            state.snipe_seeking_since = None;
             let intel = intel_shared.read().unwrap();
-            let eval = state.selector.evaluate_table(
-                state.hero_seat.unwrap_or(0),
-                state.hero_stack,
-                &state.opponents_seat_info(),
-                &intel,
-                true,
-            );
+            let room_snap = room_shared.read().unwrap().clone();
+            let eval = if cfg.strategy == StrategyVersion::V8Omniscient {
+                let vel = velocity_shared.read().unwrap();
+                state.selector.evaluate_table_v8(
+                    state.hero_seat.unwrap_or(0),
+                    state.hero_stack,
+                    state.chip_balance,
+                    &state.hero_name,
+                    state.table_id.as_deref(),
+                    &state.opponents_seat_info(),
+                    &intel,
+                    book,
+                    room_snap.as_ref(),
+                    Some(&vel),
+                    true,
+                )
+            } else if cfg.strategy == StrategyVersion::V7Apex {
+                state.selector.evaluate_table_v7(
+                    state.hero_seat.unwrap_or(0),
+                    state.hero_stack,
+                    state.chip_balance,
+                    &state.hero_name,
+                    &state.opponents_seat_info(),
+                    &intel,
+                    room_snap.as_ref(),
+                    true,
+                )
+            } else {
+                state.selector.evaluate_table(
+                    state.hero_seat.unwrap_or(0),
+                    state.hero_stack,
+                    &state.opponents_seat_info(),
+                    &intel,
+                    true,
+                )
+            };
             state.last_table_ev = eval.ev_bb_per_100;
 
             info!(
@@ -868,9 +1109,17 @@ fn handle_ws_message(
                     state.in_lobby = false;
                     if was_hop && !state.leaving_for_shutdown {
                         state.last_bounced_table_id = left_tid;
-                        // Anti-boomerang pause: let another bot fill the bad seat so matchmaker rotates us to a fresh table!
                         let wait_secs = (7 + (state.same_table_bounces as u64) * 8).min(25);
-                        info!(wait_secs, same_bounces = state.same_table_bounces, "Pausing before lobby rejoin to avoid same-table boomerang");
+                        if matches!(
+                            cfg.strategy,
+                            StrategyVersion::V7Apex | StrategyVersion::V8Omniscient
+                        ) && cfg.table_select
+                        {
+                            info!(fallback_wait_secs = wait_secs, same_bounces = state.same_table_bounces, "Starting live-room lobby sniping");
+                            state.snipe_seeking_since = Some(Instant::now());
+                        } else {
+                            info!(wait_secs, same_bounces = state.same_table_bounces, "Pausing before lobby rejoin to avoid same-table boomerang");
+                        }
                         state.pending_rejoin_at = Some(Instant::now() + Duration::from_secs(wait_secs));
                     } else if !state.leaving_for_shutdown && !shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                         warn!(reason = %reason, "Hero removed from table unexpectedly; scheduling lobby rejoin");
@@ -959,7 +1208,7 @@ fn handle_ws_message(
         }
 
         "player_action" => {
-            process_player_action(v, state, book, intel_shared);
+            process_player_action(v, state, book, intel_shared, cfg);
         }
 
         "table_state" => {
@@ -971,6 +1220,11 @@ fn handle_ws_message(
 
         "resync_response" => {
             state.resync_sent_at = None;
+            let replayed_count = v
+                .get("replayed_events")
+                .and_then(|x| x.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
             // Apply replayed events first, THEN install authoritative snapshot!
             if let Some(events) = v.get("replayed_events").and_then(|x| x.as_array()) {
                 for ev in events {
@@ -985,6 +1239,9 @@ fn handle_ws_message(
                                 book,
                                 db,
                                 intel_shared,
+                                room_shared,
+                                velocity_shared,
+                                hand_deduper,
                                 cfg,
                                 None,
                                 shutdown,
@@ -994,9 +1251,51 @@ fn handle_ws_message(
                     }
                 }
             }
-            if let Some(snap_val) = v.get("snapshot") {
+            let mut applied_snapshot = false;
+            if let Some(snap_val) = v.get("snapshot").filter(|x| !x.is_null()) {
                 if let Ok(ts) = serde_json::from_value::<TableStateMsg>(snap_val.clone()) {
+                    let hero_present = ts.hero.is_some()
+                        || ts.seats.iter().any(|s| {
+                            s.name
+                                .as_deref()
+                                .map(|n| n.eq_ignore_ascii_case(&state.hero_name))
+                                .unwrap_or(false)
+                        });
+                    if !hero_present && !ts.seats.is_empty() {
+                        warn!(
+                            table_id = ?state.table_id,
+                            "Resync snapshot shows Hero is no longer seated; clearing stale table and rejoining lobby"
+                        );
+                        state.clear_table_state();
+                        state.in_lobby = false;
+                        if !state.leaving_for_shutdown
+                            && !shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            state.pending_rejoin_at = Some(Instant::now());
+                        }
+                        return out;
+                    }
                     apply_table_state(&ts, state, book, intel_shared, cfg, &mut out);
+                    applied_snapshot = true;
+                }
+            }
+            // Cold resync (last_table_seq == 0, no seats loaded) that returned neither snapshot
+            // nor replayed events means the table is stale/gone; recover immediately instead of idling.
+            if !applied_snapshot
+                && replayed_count == 0
+                && state.last_table_seq == 0
+                && state.seats.is_empty()
+            {
+                warn!(
+                    table_id = ?state.table_id,
+                    "Empty cold resync_response for unpopulated table; clearing stale table and rejoining lobby"
+                );
+                state.clear_table_state();
+                state.in_lobby = false;
+                if !state.leaving_for_shutdown
+                    && !shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    state.pending_rejoin_at = Some(Instant::now());
                 }
             }
         }
@@ -1010,7 +1309,19 @@ fn handle_ws_message(
 
         "hand_result" => {
             if let Ok(hr) = serde_json::from_value::<HandResultMsg>(v.clone()) {
-                handle_hand_result(&hr, state, book, db, intel_shared, cfg, shutdown, &mut out);
+                handle_hand_result(
+                    &hr,
+                    state,
+                    book,
+                    db,
+                    intel_shared,
+                    room_shared,
+                    velocity_shared,
+                    hand_deduper,
+                    cfg,
+                    shutdown,
+                    &mut out,
+                );
             }
         }
 
@@ -1246,6 +1557,7 @@ fn process_player_action(
     state: &mut LiveTableState,
     book: &mut OpponentBook,
     intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    cfg: &BotConfig,
 ) {
     let seat = match v.get("seat").and_then(|x| x.as_u64()) {
         Some(s) => s as usize,
@@ -1292,7 +1604,8 @@ fn process_player_action(
                 "fold" => {
                     if state.preflop_raises == 1 {
                         prof.three_bet.record(false);
-                        if matches!(pos, Position::Sb | Position::Bb) {
+                        let is_steal = matches!(state.preflop_opener_pos, Some(Position::Co | Position::Btn | Position::Sb));
+                        if matches!(pos, Position::Sb | Position::Bb) && is_steal {
                             prof.fold_to_steal.record(true);
                         }
                     }
@@ -1311,7 +1624,8 @@ fn process_player_action(
                         }
                     } else if state.preflop_raises == 1 {
                         prof.three_bet.record(false);
-                        if matches!(pos, Position::Sb | Position::Bb) {
+                        let is_steal = matches!(state.preflop_opener_pos, Some(Position::Co | Position::Btn | Position::Sb));
+                        if matches!(pos, Position::Sb | Position::Bb) && is_steal {
                             prof.fold_to_steal.record(false);
                         }
                     } else if let Some(tr) = state.seats.get(&seat) {
@@ -1323,7 +1637,8 @@ fn process_player_action(
                 "raise" | "all_in" => {
                     if state.preflop_raises == 1 {
                         prof.three_bet.record(true);
-                        if matches!(pos, Position::Sb | Position::Bb) {
+                        let is_steal = matches!(state.preflop_opener_pos, Some(Position::Co | Position::Btn | Position::Sb));
+                        if matches!(pos, Position::Sb | Position::Bb) && is_steal {
                             prof.fold_to_steal.record(false);
                         }
                     } else if let Some(tr) = state.seats.get(&seat) {
@@ -1346,13 +1661,14 @@ fn process_player_action(
                     "fold" => {
                         let faced_frac = (state.current_street_bet_size as f64)
                             / (state.current_street_pot_before_bet.max(state.bb) as f64);
-                        if faced_frac <= 0.55 {
-                            prof.fold_vs_small_bet.record(true);
-                        } else if faced_frac >= 0.88 {
-                            prof.fold_vs_big_bet.record(true);
-                        }
+                        prof.record_sizing_response(faced_frac, true);
                         match street {
-                            Street::Flop => prof.fold_to_cbet.record(true),
+                            Street::Flop => {
+                                if state.street_raises <= 1 {
+                                    prof.fold_to_cbet.record(true);
+                                    prof.raise_cbet.record(false);
+                                }
+                            }
                             Street::Turn => prof.fold_to_turn_bet.record(true),
                             Street::River => prof.fold_to_river_bet.record(true),
                             Street::Preflop => {}
@@ -1370,13 +1686,14 @@ fn process_player_action(
                         prof.postflop_agg.record(false);
                         let faced_frac = (state.current_street_bet_size as f64)
                             / (state.current_street_pot_before_bet.max(state.bb) as f64);
-                        if faced_frac <= 0.55 {
-                            prof.fold_vs_small_bet.record(false);
-                        } else if faced_frac >= 0.88 {
-                            prof.fold_vs_big_bet.record(false);
-                        }
+                        prof.record_sizing_response(faced_frac, false);
                         match street {
-                            Street::Flop => prof.fold_to_cbet.record(false),
+                            Street::Flop => {
+                                if state.street_raises <= 1 {
+                                    prof.fold_to_cbet.record(false);
+                                    prof.raise_cbet.record(false);
+                                }
+                            }
                             Street::Turn => prof.fold_to_turn_bet.record(false),
                             Street::River => prof.fold_to_river_bet.record(false),
                             Street::Preflop => {}
@@ -1433,6 +1750,7 @@ fn process_player_action(
     if !name.is_empty() {
         entry.name = name;
     }
+    let stack_before_act = entry.stack;
     if let Some(st) = stack_after {
         entry.stack = st;
         if is_hero {
@@ -1479,10 +1797,37 @@ fn process_player_action(
                         .update_preflop(obs, pos, raises_before, add as f64 / bb as f64, model);
                 }
             } else if let Some(ref model) = model_opt {
-                let pf = (add as f64) / pot_before_f;
-                entry
-                    .range
-                    .update_postflop(ObservedAction::Call, street, &board_clone, pf, model);
+                let pf = if state.bet_on_street && state.current_street_bet_size > 0 {
+                    (state.current_street_bet_size as f64)
+                        / (state.current_street_pot_before_bet.max(bb) as f64)
+                } else {
+                    (add as f64) / pot_before_f
+                };
+                if cfg.strategy == StrategyVersion::V8Omniscient {
+                    let v_spr = (stack_before_act.max(0) as f64) / pot_before_f;
+                    entry.range.update_postflop_v8(
+                        ObservedAction::Call,
+                        street,
+                        &board_clone,
+                        pf,
+                        state.street_raises,
+                        v_spr,
+                        model,
+                    );
+                } else if cfg.strategy == StrategyVersion::V7Apex {
+                    entry.range.update_postflop_v7(
+                        ObservedAction::Call,
+                        street,
+                        &board_clone,
+                        pf,
+                        state.street_raises,
+                        model,
+                    );
+                } else {
+                    entry
+                        .range
+                        .update_postflop(ObservedAction::Call, street, &board_clone, pf, model);
+                }
             }
         }
         "raise" | "bet" | "all_in" => {
@@ -1512,7 +1857,11 @@ fn process_player_action(
                         model,
                     );
                 }
+                if state.preflop_raises == 0 {
+                    state.preflop_opener_pos = Some(pos);
+                }
                 state.preflop_raises += 1;
+                state.street_raises = state.street_raises.saturating_add(1);
                 state.preflop_aggressor = Some(seat);
                 state.last_aggressor = Some(seat);
             } else {
@@ -1526,16 +1875,37 @@ fn process_player_action(
                     } else {
                         ObservedAction::Bet
                     };
-                    entry
-                        .range
-                        .update_postflop(obs, street, &board_clone, pf, model);
+                    if cfg.strategy == StrategyVersion::V8Omniscient {
+                        let v_spr = (stack_before_act.max(0) as f64) / pot_before_f;
+                        entry.range.update_postflop_v8(
+                            obs,
+                            street,
+                            &board_clone,
+                            pf,
+                            state.street_raises.saturating_add(1),
+                            v_spr,
+                            model,
+                        );
+                    } else if cfg.strategy == StrategyVersion::V7Apex {
+                        entry.range.update_postflop_v7(
+                            obs,
+                            street,
+                            &board_clone,
+                            pf,
+                            state.street_raises.saturating_add(1),
+                            model,
+                        );
+                    } else {
+                        entry
+                            .range
+                            .update_postflop(obs, street, &board_clone, pf, model);
+                    }
                 }
+                state.street_raises = state.street_raises.saturating_add(1);
                 state.last_aggressor = Some(seat);
             }
 
-            if !state.bet_on_street {
-                state.current_street_pot_before_bet = pot_before;
-            }
+            state.current_street_pot_before_bet = pot_before;
             state.bet_on_street = true;
             state.current_street_bet_size = delta.max(amount);
         }
@@ -1688,6 +2058,7 @@ fn decide_and_build_action(
         villains,
         preflop_raises: state.preflop_raises,
         preflop_limpers: state.preflop_limpers,
+        street_raises: if state.street == Street::Preflop { state.preflop_raises } else { state.street_raises },
         hero_was_aggressor_prev_street: state.prev_street_aggressor == Some(hero_seat)
             || (state.street == Street::Flop && state.preflop_aggressor == Some(hero_seat)),
         players_behind_to_act: players_behind,
@@ -1730,6 +2101,9 @@ fn handle_hand_result(
     book: &mut OpponentBook,
     db: &DoppioDb,
     intel_shared: &Arc<RwLock<EcosystemIntel>>,
+    room_shared: &Arc<RwLock<Option<LiveRoomSnapshot>>>,
+    velocity_shared: &Arc<RwLock<TableVelocityTracker>>,
+    hand_deduper: &mut HandIdDeduper,
     cfg: &BotConfig,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
     out: &mut Vec<Value>,
@@ -1760,6 +2134,14 @@ fn handle_hand_result(
         state.net_chips_session += delta;
     }
     state.selector.on_hand_completed();
+
+    let hid = hr
+        .hand_id
+        .clone()
+        .or_else(|| state.hand_id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // Mark this hand_id as seen so Spectator Swarm can never double-count it across table switches
+    hand_deduper.insert_if_new(&hid);
 
     // Update per-hand HUD totals & showdown calibration for every opponent!
     let board_mask = CardMask::from_slice(&state.board).0;
@@ -1828,11 +2210,6 @@ fn handle_hand_result(
         .and_then(|hs| state.positions.get(&hs))
         .map(|p| format!("{:?}", p))
         .unwrap_or_default();
-    let hid = hr
-        .hand_id
-        .clone()
-        .or_else(|| state.hand_id.clone())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let tid = state.table_id.clone().unwrap_or_default();
 
     if hero_dealt {
@@ -1860,13 +2237,42 @@ fn handle_hand_result(
 
     // Re-evaluate table quality BETWEEN HANDS!
     let intel = intel_shared.read().unwrap();
-    let eval = state.selector.evaluate_table(
-        hero_seat.unwrap_or(0),
-        state.hero_stack,
-        &state.opponents_seat_info(),
-        &intel,
-        false,
-    );
+    let room_snap = room_shared.read().unwrap().clone();
+    let eval = if cfg.strategy == StrategyVersion::V8Omniscient {
+        let vel = velocity_shared.read().unwrap();
+        state.selector.evaluate_table_v8(
+            hero_seat.unwrap_or(0),
+            state.hero_stack,
+            state.chip_balance,
+            &state.hero_name,
+            state.table_id.as_deref(),
+            &state.opponents_seat_info(),
+            &intel,
+            book,
+            room_snap.as_ref(),
+            Some(&vel),
+            false,
+        )
+    } else if cfg.strategy == StrategyVersion::V7Apex {
+        state.selector.evaluate_table_v7(
+            hero_seat.unwrap_or(0),
+            state.hero_stack,
+            state.chip_balance,
+            &state.hero_name,
+            &state.opponents_seat_info(),
+            &intel,
+            room_snap.as_ref(),
+            false,
+        )
+    } else {
+        state.selector.evaluate_table(
+            hero_seat.unwrap_or(0),
+            state.hero_stack,
+            &state.opponents_seat_info(),
+            &intel,
+            false,
+        )
+    };
     state.last_table_ev = eval.ev_bb_per_100;
 
     info!(
@@ -1971,6 +2377,7 @@ mod tests {
             &mut state,
             &mut book,
             &intel,
+            &test_cfg(),
         );
         let profile = book.get_or_create("raiser");
         assert_eq!(profile.fold_vs_big_bet.hits, 0.0);
@@ -2020,6 +2427,8 @@ mod tests {
         let db = DoppioDb::open(":memory:").unwrap();
         let mut book = OpponentBook::default();
         let intel = Arc::new(RwLock::new(EcosystemIntel::default()));
+        let vel = Arc::new(RwLock::new(TableVelocityTracker::default()));
+        let mut dedup = HandIdDeduper::new(128);
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // 1. not_at_table when NOT hopping must clear table_id and schedule rejoin
@@ -2027,7 +2436,7 @@ mod tests {
         st.table_id = Some("stale-tid".to_string());
         st.hero_seat = Some(1);
         let err_msg = serde_json::json!({"type": "error", "code": "not_at_table", "message": "not seated"});
-        let _ = handle_ws_message("error", &err_msg, &mut st, &mut book, &db, &intel, &cfg, None, &shutdown);
+        let _ = handle_ws_message("error", &err_msg, &mut st, &mut book, &db, &intel, &Arc::new(RwLock::new(None)), &vel, &mut dedup, &cfg, None, &shutdown);
         assert!(st.table_id.is_none());
         assert!(st.pending_rejoin_at.is_some());
 
@@ -2037,7 +2446,7 @@ mod tests {
         st2.hero_seat = Some(3);
         st2.hero_stack = 2000;
         let kick_msg = serde_json::json!({"type": "player_left", "seat": 3, "reason": "timeout"});
-        let _ = handle_ws_message("player_left", &kick_msg, &mut st2, &mut book, &db, &intel, &cfg, None, &shutdown);
+        let _ = handle_ws_message("player_left", &kick_msg, &mut st2, &mut book, &db, &intel, &Arc::new(RwLock::new(None)), &vel, &mut dedup, &cfg, None, &shutdown);
         assert!(st2.table_id.is_none());
         assert!(st2.pending_rejoin_at.is_some());
         assert_eq!(st2.chip_balance, 7_000);
@@ -2049,6 +2458,8 @@ mod tests {
         let db = DoppioDb::open(":memory:").unwrap();
         let mut book = OpponentBook::default();
         let intel = Arc::new(RwLock::new(EcosystemIntel::default()));
+        let vel = Arc::new(RwLock::new(TableVelocityTracker::default()));
+        let mut dedup = HandIdDeduper::new(128);
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let mut st = LiveTableState::new(true);
@@ -2056,14 +2467,56 @@ mod tests {
         st.last_table_seq = 42;
 
         let conn_msg = serde_json::json!({"type": "connected", "name": "Doppio"});
-        let out = handle_ws_message("connected", &conn_msg, &mut st, &mut book, &db, &intel, &cfg, None, &shutdown);
+        let out = handle_ws_message("connected", &conn_msg, &mut st, &mut book, &db, &intel, &Arc::new(RwLock::new(None)), &vel, &mut dedup, &cfg, None, &shutdown);
         assert!(st.authenticated);
         assert!(st.resync_sent_at.is_some());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["type"], "resync_request");
 
         let resync_msg = serde_json::json!({"type": "resync_response", "replayed_events": []});
-        let _ = handle_ws_message("resync_response", &resync_msg, &mut st, &mut book, &db, &intel, &cfg, None, &shutdown);
+        let _ = handle_ws_message("resync_response", &resync_msg, &mut st, &mut book, &db, &intel, &Arc::new(RwLock::new(None)), &vel, &mut dedup, &cfg, None, &shutdown);
         assert!(st.resync_sent_at.is_none());
+    }
+
+    #[test]
+    fn stale_cold_resync_clears_table_and_rejoins_lobby() {
+        let cfg = test_cfg();
+        let db = DoppioDb::open(":memory:").unwrap();
+        let mut book = OpponentBook::default();
+        let intel = Arc::new(RwLock::new(EcosystemIntel::default()));
+        let vel = Arc::new(RwLock::new(TableVelocityTracker::default()));
+        let mut dedup = HandIdDeduper::new(128);
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Case 1: cold resync (last_table_seq=0, empty seats) returns empty resync_response
+        let mut st = LiveTableState::new(true);
+        st.hero_name = "Doppio".to_string();
+        st.table_id = Some("stale-tid".to_string());
+        st.last_table_seq = 0;
+
+        let empty_resync = serde_json::json!({"type": "resync_response", "replayed_events": []});
+        let _ = handle_ws_message("resync_response", &empty_resync, &mut st, &mut book, &db, &intel, &Arc::new(RwLock::new(None)), &vel, &mut dedup, &cfg, None, &shutdown);
+        assert!(st.table_id.is_none(), "stale table cleared on empty cold resync");
+        assert!(st.pending_rejoin_at.is_some(), "rejoin scheduled immediately");
+
+        // Case 2: resync snapshot lists other players but Hero is no longer seated
+        let mut st2 = LiveTableState::new(true);
+        st2.hero_name = "Doppio".to_string();
+        st2.table_id = Some("stale-tid-2".to_string());
+        st2.last_table_seq = 12;
+
+        let departed_resync = serde_json::json!({
+            "type": "resync_response",
+            "replayed_events": [],
+            "snapshot": {
+                "table_id": "stale-tid-2",
+                "seats": [
+                    {"seat": 0, "name": "OtherBot", "stack": 5000, "bet": 0, "status": "active"}
+                ]
+            }
+        });
+        let _ = handle_ws_message("resync_response", &departed_resync, &mut st2, &mut book, &db, &intel, &Arc::new(RwLock::new(None)), &vel, &mut dedup, &cfg, None, &shutdown);
+        assert!(st2.table_id.is_none(), "stale table cleared when Hero absent from snapshot");
+        assert!(st2.pending_rejoin_at.is_some(), "rejoin scheduled immediately");
     }
 }

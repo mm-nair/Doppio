@@ -22,6 +22,10 @@ pub enum StrategyVersion {
     /// v5.0: Jekyll & Hyde Dual-Regime Exploiter (ATM Min-Steal/0%-Bluff + Shark Sizing-Cliff Inversion + 5 Bug Fixes)!
     V5JekyllHyde,
     V6EligiblePot,
+    /// v7.0: Apex Live-Snipe + Exact Hand-Strength Taxonomy + Multi-Raise/Overbet Discipline + 0%-Rake Deep-Stack Meta!
+    V7Apex,
+    /// v8.0: Omniscient Spectator-Swarm HUD + Effective-Stack/Zero-SPR/Raise-War/Cliff-Curve Fixes + Deep-Stack Fortress!
+    V8Omniscient,
 }
 
 impl StrategyVersion {
@@ -33,6 +37,8 @@ impl StrategyVersion {
             StrategyVersion::V4Trained => "v4.0",
             StrategyVersion::V5JekyllHyde => "v5.0",
             StrategyVersion::V6EligiblePot => "v6.0",
+            StrategyVersion::V7Apex => "v7.0",
+            StrategyVersion::V8Omniscient => "v8.0",
         }
     }
 }
@@ -55,6 +61,8 @@ pub struct DecisionContext<'a> {
     pub villains: Vec<VillainState<'a>>,
     pub preflop_raises: u8,
     pub preflop_limpers: u8,
+    /// Number of aggressive bet/raise actions on the CURRENT street so far (0=unopened, 1=bet/open, 2=raise/3bet, 3=3bet/4bet, ...).
+    pub street_raises: u8,
     pub hero_was_aggressor_prev_street: bool,
     pub players_behind_to_act: usize,
     pub hero_range: Option<&'a RangeBelief>,
@@ -83,6 +91,12 @@ pub struct DecisionOutput {
 }
 
 pub fn decide(ctx: &DecisionContext<'_>) -> DecisionOutput {
+    if ctx.strategy == StrategyVersion::V8Omniscient {
+        return crate::solver_v8::decide_v8(ctx);
+    }
+    if ctx.strategy == StrategyVersion::V7Apex {
+        return crate::solver_v7::decide_v7(ctx);
+    }
     if ctx.strategy == StrategyVersion::V6EligiblePot {
         return crate::solver_v6::decide_v6(ctx);
     }
